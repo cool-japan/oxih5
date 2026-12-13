@@ -7,6 +7,56 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.2.4] - Unreleased
+
+### Added
+
+- **`File::dataset_header` and `File::dataset_header_at`: a dataset's shape
+  and type without its values.** `File::dataset` reads the whole dataset to
+  answer what shape it has. The two new methods parse only the dataspace and
+  datatype messages of the object header and return a `DatasetHeader`
+  (`shape`, `dtype`, `max_dims`, `is_unlimited()`), so the cost of asking does
+  not grow with the dataset, and on a mapped file no data page is touched.
+  Checked against the full read on every dataset of every fixture, and on a
+  file whose values have been cut off.
+
+- **`oxih5::map_file` / `File::map_file`: map a file that is already open.**
+  `open_mmap` opens a path and maps what it finds there. A caller that has
+  already opened the file — to check its size and modification time before
+  trusting a cache, or because it was handed a descriptor and no path — can
+  now map that same file: the mapping follows the open file, even if another
+  has been renamed over its path in the meantime. `open_mmap` now opens the
+  path and calls `map_file`.
+
+- **`NcFile::open_mmap` and `NcFile::from_h5`.** `open_mmap` opens a NetCDF-4
+  file through `oxih5::open_mmap`; `from_h5` reads an `oxih5::File` that is
+  already open (from `oxih5::map_file`, for instance) according to the
+  NetCDF-4 conventions.
+
+- **Chunk index resolution is public: `oxih5_format::chunked::{chunk_records,
+  ChunkIndexQuery, index_of}`, with `File::bytes`.** The one function that
+  turns a chunked layout into its chunk records — v1 and v2 B-trees, fixed
+  and extensible arrays, single-chunk and implicit — was crate-private, so a
+  caller that wanted to know where a dataset's chunks are had to reimplement
+  it. With it public, and `File::bytes` giving the bytes the handle holds, a
+  caller can list a dataset's chunks (address, stored size, filter mask,
+  offset) and read them itself: with positioned reads instead of through the
+  mapping, for instance, or one chunk at a time. Checked by assembling a
+  dataset of each index kind from its chunk records.
+
+### Changed
+
+- **`oxinetcdf` resolves a file from its object headers alone.** To learn a
+  variable's shape and type, and a dimension's length, the resolver called
+  `File::dataset` / `File::dataset_at`, which read every value of every
+  variable. With the copies `NcFile::open` makes of the file, opening a 7 GB
+  file and resolving its root group took 22 seconds and 21 GB of memory
+  before one value had been asked for. The resolver now uses
+  `File::dataset_header` / `dataset_header_at`. A variable whose values could
+  not be read was also left out of the group without a word; it is now listed,
+  and the error comes when its values are read. Pinned by resolving
+  `prefix_021_basic.nc` with the values of one variable cut off.
+
 ## [0.2.3] - 2026-08-06
 
 ### Fixed

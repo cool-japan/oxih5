@@ -9,9 +9,11 @@ use oxih5_format::superblock::SuperblockExtension;
 use oxih5_format::{header, superblock, ChunkIndexCache};
 
 use crate::links::GroupRef;
+use crate::reader::DatasetHeader;
 use crate::reader::{
     find_symbol_table_addresses, navigate_to_group, read_attributes_from_header,
-    read_dataset_from_group, read_dataset_from_object_header, resolve_header_address_in,
+    read_dataset_from_group, read_dataset_from_object_header, read_dataset_header,
+    resolve_header_address_in,
 };
 use crate::slicing::{read_dataset_hyperslab_internal, read_dataset_slice_lazy};
 use crate::{AttrView, DimSelection, FileData, FileInfo, Group, Hyperslab, ObjectKind};
@@ -43,6 +45,19 @@ impl File {
         crate::open_mmap(path)
     }
 
+    /// Map an HDF5 file that is already open, read-only, for reading.
+    ///
+    /// The mapping is of the file `file` refers to, even if another file has
+    /// been renamed over its path since it was opened.  `source_dir` is the
+    /// directory that relative external links resolve against.  The file must
+    /// not be modified externally for the lifetime of this handle.
+    pub fn map_file(
+        file: &std::fs::File,
+        source_dir: std::path::PathBuf,
+    ) -> Result<Self, OxiH5Error> {
+        crate::map_file(file, source_dir)
+    }
+
     /// Open an HDF5 file from in-memory bytes (for testing and fuzzing).
     ///
     /// The provided bytes are copied into a heap-allocated `Arc<Vec<u8>>` and
@@ -55,6 +70,15 @@ impl File {
             source_dir: std::path::PathBuf::from("."),
             chunk_cache: ChunkIndexCache::new(),
         })
+    }
+
+    /// The file's bytes as this handle holds them: the heap copy made by
+    /// [`File::open`], or the mapping made by [`File::open_mmap`].
+    ///
+    /// With the parsers of `oxih5-format` a caller can read object headers and
+    /// chunk indices from this slice without a second copy of the file.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
     }
 
     /// List all top-level dataset names in the root group.
@@ -321,6 +345,37 @@ impl File {
             )?;
             Ok(ObjectKind::Dataset(ds))
         }
+    }
+
+    /// The shape and type of the dataset at `path`, read from its object
+    /// header alone.
+    ///
+    /// Unlike [`File::dataset`] this reads none of the dataset's values, so
+    /// its cost does not grow with the dataset's size, and on a handle from
+    /// [`File::open_mmap`] no data page is touched.  Links are followed as
+    /// [`File::dataset`] follows them.
+    pub fn dataset_header(&self, path: &str) -> Result<DatasetHeader, OxiH5Error> {
+        let normalized = path.trim_start_matches('/');
+        let mut parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let dataset_name = parts
+            .pop()
+            .ok_or_else(|| OxiH5Error::NotFound(path.to_string()))?;
+        let parent = navigate_to_group(&self.data, GroupRef::root(&self.data)?, &parts)?;
+        let address =
+            resolve_header_address_in(&self.data, parent, dataset_name, &self.source_dir)?;
+        read_dataset_header(&self.data, address, dataset_name)
+    }
+
+    /// The shape and type of the dataset whose object header is at `addr`,
+    /// read from that header alone.
+    ///
+    /// The header-only counterpart of [`File::dataset_at`]; see
+    /// [`File::dataset_header`].
+    pub fn dataset_header_at(&self, addr: u64) -> Result<DatasetHeader, OxiH5Error> {
+        if addr == u64::MAX {
+            return Err(OxiH5Error::NotFound("undefined object reference".into()));
+        }
+        read_dataset_header(&self.data, addr, &format!("@{addr:#x}"))
     }
 
     /// Resolve an object reference directly to a `Dataset`.
