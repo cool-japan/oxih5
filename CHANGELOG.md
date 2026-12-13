@@ -7,6 +7,101 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.2.4] - Unreleased
+
+### Fixed
+
+**Dense attribute storage was invisible**
+
+- **Objects with more than eight attributes read as having none.** libhdf5
+  moves attributes out of the object header into *dense* storage — a fractal
+  heap of attribute messages indexed by version-2 B-trees — once an object
+  crosses its compact limit (eight by default), and records their location in
+  an Attribute Info message (0x0015). oxih5 only walked compact Attribute
+  messages (0x000C), so every attribute of such an object vanished. netCDF-4
+  adds five attributes of its own to every coordinate variable, so four user
+  attributes were enough to trigger this, and `oxinetcdf` then lost the
+  dimension-scale markers and degraded real CF files to `phony_dim_N`.
+  `oxih5_format::attributes::read_attributes` now enumerates both stores:
+  `attr_msg::parse_attribute_info` decodes the message, and
+  `btree_v2::parse_attr_creation_order_index` / `parse_attr_name_index` walk
+  the type-9 and type-8 indices over the existing fractal-heap reader.
+  `File::attrs_of`, `attr_views`, `Dataset::attributes` and `Group::attrs` all
+  go through it. Pinned against `tests/fixtures/dense_attrs.nc` (`ncgen -4`,
+  netCDF-C 4.10.1 / libhdf5 2.1.1).
+
+**Fractal heaps with an indirect root block were unreadable**
+
+- **A root indirect block was mistaken for a direct block, and its entries
+  were misaligned.** `FractalHeap::read_object` treated any root whose row
+  count fitted the direct rows as a direct block, so an `FHIB` root failed the
+  `FHDB` signature check; and `block_offset_size` read `size_of_offsets` bytes
+  for the indirect block's "Block Offset" field where the format specifies
+  `ceil(max_heap_size_bits / 8)` (5 bytes for libhdf5's 40-bit attribute heaps),
+  shifting every child address by three bytes. libhdf5 moves a heap to an
+  indirect root as soon as it outgrows its starting block (1 KiB for attribute
+  heaps), so any object with a few hundred bytes of dense attributes — every
+  real-world netCDF-4 root group — hit this. The root kind now follows the
+  "Current # of Rows" field alone and the offset width follows the heap size;
+  `dense_attrs.nc` carries a 1.6 KB attribute to pin the indirect layout.
+
+**Groups of more than eight links were unreadable in netCDF-4 files**
+
+- **The Link Info message's addresses were read in the wrong order.** The
+  message (0x0002) states the fractal heap address, then the name index
+  address, and last — only when creation order is indexed — the
+  creation-order index address. `link_msg::parse_link_info` read the
+  creation-order index first, so with that flag set it took the heap address
+  for the creation-order index and the name index address for the heap.
+  netCDF-4 tracks and indexes the creation order of links in every group, and
+  libhdf5 moves a group's links into dense storage once it holds more than
+  eight, so any netCDF-4 group of nine or more variables failed with
+  `FractalHeap: bad signature`, the bytes found there being `BTHD`, the name
+  index's header. Pinned against
+  `tests/fixtures/dense_links.nc` (`ncgen -4`, netCDF-C 4.10.1 /
+  libhdf5 2.1.1): twelve variables in the root group and twelve in a
+  sub-group.
+
+**Compound datatypes written by netCDF-C were rejected**
+
+- **A version 3 compound's member offsets were read as four bytes each.**
+  Version 3 of the datatype message states each member's byte offset in as few
+  bytes as the compound's size needs — one byte for a compound shorter than
+  256 bytes — where versions 1 and 2 use four. `datatype::parse_compound` read
+  four always, so every member after the first was parsed from the wrong
+  position, and the dataset failed with whatever error the misread bytes led
+  to (an unsupported datatype class, an out-of-bounds opaque tag). netCDF-C
+  writes its compound types in version 3. The offset is now read in the width
+  the version and the compound's size give. Pinned against
+  `tests/fixtures/compound_v3.nc` (`ncgen -4`, netCDF-C 4.10.1 /
+  libhdf5 2.1.1).
+
+**Version 2 B-trees of more than one node were unreadable**
+
+- **An internal node's child pointers were read with two-byte record counts.**
+  Beside each child's address an internal node keeps the number of records in
+  that child and, above the lowest internal level, the number in the child's
+  whole subtree. libhdf5 writes each count in as few bytes as the largest
+  value the tree's node size allows (`H5B2__hdr_init`): one byte for the
+  512-byte nodes of attribute and link indices. Both readers in
+  `btree_v2` read the address and a two-byte count, so the second child
+  pointer was read a byte out of place and the walk failed with an error
+  such as `BTreeV2 type 9 index: node at 0x2500000000000013 truncated`, the
+  address being the next pointer's high bytes under this one's count. This
+  hit any
+  object of more than 38 attributes (29 where only names are indexed), any
+  group of more than 45 links, and any chunked dataset whose v2 B-tree index
+  has more than one node. The widths now follow the header's node size and
+  record size.
+- **An internal node's own records were skipped.** They are entries of their
+  own, each sorting between the children either side of it, not copies of
+  leaf records. Records are now gathered in order, a node's own between its
+  children. Pinned against `tests/fixtures/btree_v2_internal.nc` (`ncgen -4`,
+  netCDF-C 4.10.1 / libhdf5 2.1.1): a variable of 50 attributes and a group
+  of 60 variables.
+
+---
+
 ## [0.2.3] - 2026-08-06
 
 ### Fixed
