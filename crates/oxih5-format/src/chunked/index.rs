@@ -3,7 +3,7 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use crate::btree_v2::{BTreeV2, ChunkRecord};
-use crate::message::SingleChunkInfo;
+use crate::message::{LayoutInfo, SingleChunkInfo};
 use crate::{btree_v1_chunk, ea_index, fa_index};
 use oxih5_core::OxiH5Error;
 use std::sync::Arc;
@@ -77,7 +77,52 @@ pub(crate) struct ChunkIndexQuery<'a> {
     pub elem_size: usize,
     /// Stored size + filter mask for a filtered single-chunk index.
     pub single_chunk: Option<SingleChunkInfo>,
+    /// Whether chunks that reach over the edge bypass the filters.
+    pub partial_chunks_unfiltered: bool,
 }
+
+/// The records of a chunked dataset's stored chunks, in the order of its index.
+///
+/// Chunks that were never written have no record.
+///
+/// # Errors
+///
+/// [`OxiH5Error::Format`] when `layout` is not chunked or its index is damaged.
+pub fn stored_chunks(
+    file_data: &[u8],
+    layout: &LayoutInfo,
+    shape: DatasetShape<'_>,
+    elem_size: usize,
+    cache: Option<&ChunkIndexCache>,
+) -> Result<Arc<Vec<ChunkRecord>>, OxiH5Error> {
+    let LayoutInfo::Chunked {
+        data_address,
+        chunk_dims,
+        index_type,
+        single_chunk,
+        partial_chunks_unfiltered,
+        ..
+    } = layout
+    else {
+        return Err(OxiH5Error::Format("the dataset is not chunked".into()));
+    };
+    // The last entry is the element size.
+    let real_chunk_dims = chunk_dims
+        .get(..shape.dims.len())
+        .ok_or_else(|| OxiH5Error::Format("chunks of a lower rank than the dataset".into()))?;
+    let query = ChunkIndexQuery {
+        index: index_of(*index_type, "stored_chunks")?,
+        index_address: *data_address,
+        real_chunk_dims,
+        dataset_dims: shape.dims,
+        max_dims: shape.max_dims,
+        elem_size,
+        single_chunk: *single_chunk,
+        partial_chunks_unfiltered: *partial_chunks_unfiltered,
+    };
+    chunk_records(file_data, &query, cache)
+}
+
 /// Translate oxih5's internal `index_type` discriminant (as stored in
 /// [`LayoutInfo::Chunked`]) into a [`ChunkIndex`].
 ///
@@ -117,8 +162,8 @@ pub fn resolve_chunk_index(
 ) -> Result<Vec<ChunkRecord>, OxiH5Error> {
     match index {
         ChunkIndex::BTreeV1 => btree_v1_chunk::parse(file_data, index_address, ndims),
-        ChunkIndex::FixedArray => fa_index::parse_fixed_array(file_data, index_address, ndims),
-        ChunkIndex::ExtensibleArray
+        ChunkIndex::FixedArray
+        | ChunkIndex::ExtensibleArray
         | ChunkIndex::BTreeV2
         | ChunkIndex::SingleChunk
         | ChunkIndex::Implicit => Err(OxiH5Error::Format(format!(
@@ -197,10 +242,14 @@ fn single_chunk_records(q: &ChunkIndexQuery<'_>) -> Result<Vec<ChunkRecord>, Oxi
 /// dimensions, no filter pipeline and early allocation, so every chunk exists,
 /// every chunk is stored uncompressed at its full size, and chunk *n* begins at
 /// `address + n * chunk_bytes` with *n* running in row-major order over the
-/// chunk grid.
-fn implicit_records(q: &ChunkIndexQuery<'_>) -> Result<Vec<ChunkRecord>, OxiH5Error> {
+/// grid of all chunks that the *maximum* dimensions allow.
+fn implicit_records(
+    file_len: usize,
+    q: &ChunkIndexQuery<'_>,
+) -> Result<Vec<ChunkRecord>, OxiH5Error> {
     let ndims = q.dataset_dims.len();
     let counts = chunk_counts(q.dataset_dims, q.real_chunk_dims)?;
+    let max_counts = chunk_counts(q.max_dims.unwrap_or(q.dataset_dims), q.real_chunk_dims)?;
     let chunk_bytes = chunk_byte_size(q.real_chunk_dims, q.elem_size)?;
     let size = u32::try_from(chunk_bytes).map_err(|_| {
         OxiH5Error::Format(format!(
@@ -216,12 +265,28 @@ fn implicit_records(q: &ChunkIndexQuery<'_>) -> Result<Vec<ChunkRecord>, OxiH5Er
         OxiH5Error::Format("implicit chunk layout: chunk count exceeds addressable range".into())
     })?;
 
+    // Every chunk is stored, so together they cannot outgrow the file.
+    if total
+        .checked_mul(chunk_bytes)
+        .map_or(true, |bytes| bytes > file_len)
+    {
+        return Err(OxiH5Error::Format(format!(
+            "implicit chunk layout: {total} chunks of {chunk_bytes} bytes exceed the file \
+             ({file_len} bytes)"
+        )));
+    }
+
     let mut records = Vec::with_capacity(total);
     let mut coords = vec![0u64; ndims];
-    for n in 0..total {
-        let byte_offset = (n as u64).checked_mul(chunk_bytes as u64).ok_or_else(|| {
-            OxiH5Error::Format("implicit chunk layout: chunk offset overflows".into())
-        })?;
+    for _ in 0..total {
+        let byte_offset = coords
+            .iter()
+            .zip(&max_counts)
+            .try_fold(0u64, |n, (&c, &max)| n.checked_mul(max)?.checked_add(c))
+            .and_then(|n| n.checked_mul(chunk_bytes as u64))
+            .ok_or_else(|| {
+                OxiH5Error::Format("implicit chunk layout: chunk offset overflows".into())
+            })?;
         let address = q.index_address.checked_add(byte_offset).ok_or_else(|| {
             OxiH5Error::Format("implicit chunk layout: chunk address overflows".into())
         })?;
@@ -270,16 +335,6 @@ pub(crate) fn chunk_records(
 
     let compute = || -> Result<Vec<ChunkRecord>, OxiH5Error> {
         match q.index {
-            // The fixed-array index needs the chunk and dataset shapes to
-            // reconstruct each chunk's offset from its linear array position.
-            ChunkIndex::FixedArray => fa_index::parse_fixed_array_v4_with_dataset_dims(
-                file_data,
-                q.index_address,
-                ndims,
-                q.real_chunk_dims,
-                q.dataset_dims,
-                chunk_byte_size(q.real_chunk_dims, q.elem_size)?,
-            ),
             // A v2 B-tree stores scaled coordinates, and an unfiltered record
             // omits the chunk size entirely; both come from the geometry.
             ChunkIndex::BTreeV2 => {
@@ -301,31 +356,46 @@ pub(crate) fn chunk_records(
                 .records()
                 .to_vec())
             }
-            // An extensible array stores no chunk coordinates at all: each
-            // element's position comes from its linear index combined with the
-            // chunk grid the *maximum* dimensions imply.
-            ChunkIndex::ExtensibleArray => {
+            // The arrays store no chunk coordinates at all: they follow from an
+            // element's position in the grid the *maximum* dimensions imply.
+            ChunkIndex::FixedArray | ChunkIndex::ExtensibleArray => {
                 let chunk_bytes = chunk_byte_size(q.real_chunk_dims, q.elem_size)?;
                 let chunk_bytes = u32::try_from(chunk_bytes).map_err(|_| {
                     OxiH5Error::Format(format!(
-                        "extensible array chunk index: chunk size {chunk_bytes} exceeds u32"
+                        "chunk index array: chunk size {chunk_bytes} exceeds u32"
                     ))
                 })?;
-                ea_index::parse_extensible_array(
-                    file_data,
-                    q.index_address,
-                    &ea_index::EaGeometry {
-                        chunk_dims: q.real_chunk_dims,
-                        dataset_dims: q.dataset_dims,
-                        max_dims: q.max_dims,
-                        chunk_bytes,
-                    },
-                )
+                let geom = ea_index::EaGeometry {
+                    chunk_dims: q.real_chunk_dims,
+                    dataset_dims: q.dataset_dims,
+                    max_dims: q.max_dims,
+                    chunk_bytes,
+                };
+                if q.index == ChunkIndex::FixedArray {
+                    fa_index::parse_fixed_array(file_data, q.index_address, &geom)
+                } else {
+                    ea_index::parse_extensible_array(file_data, q.index_address, &geom)
+                }
             }
             ChunkIndex::SingleChunk => single_chunk_records(q),
-            ChunkIndex::Implicit => implicit_records(q),
+            ChunkIndex::Implicit => implicit_records(file_data.len(), q),
             other => resolve_chunk_index(file_data, other, q.index_address, ndims),
         }
+    };
+    let compute = || {
+        let mut records = compute()?;
+        if q.partial_chunks_unfiltered {
+            for record in &mut records {
+                let ends = record.offsets.iter().zip(q.real_chunk_dims);
+                let partial = ends
+                    .zip(q.dataset_dims)
+                    .any(|((at, chunk), size)| at.saturating_add(*chunk) > *size);
+                if partial {
+                    record.filter_mask = u32::MAX;
+                }
+            }
+        }
+        Ok(records)
     };
 
     match cache {

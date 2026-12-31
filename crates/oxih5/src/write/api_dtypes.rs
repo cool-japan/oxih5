@@ -2,10 +2,13 @@
 //!
 //! Compound records (class 6), ragged variable-length sequences (class 9
 //! subtype 0), array elements (class 10), opaque blobs (class 5) and bitfields
-//! (class 4).  Every one of them is a datatype whose message length depends on
-//! the caller's description, so each entry point encodes that description once,
-//! up front, through [`super::dtype`] — a bad member list, a zero extent or an
-//! unwritable member type is a typed error at the *call*, not at build time.
+//! (class 4), from raw element bytes; [`super::api_values`] takes values
+//! instead, of any datatype.
+//!
+//! Every one of them is a datatype whose message length depends on the caller's
+//! description, so each entry point encodes that description once, up front,
+//! through [`super::dtype`] — a bad member list, a zero extent or an unwritable
+//! member type is a typed error at the *call*, not at build time.
 //!
 //! # Row bytes, not typed rows
 //!
@@ -18,8 +21,9 @@
 
 use oxih5_core::{ByteOrder, CompoundField, Dtype, OxiH5Error};
 
-use super::dtype::{self, member_elem_type, EncodedDtype};
+use super::dtype::{self, EncodedDtype};
 use super::elem::ElemType;
+use super::refs::ValueRefs;
 use super::tree::{insertion_point, DatasetDesc, Storage};
 use super::{checked_byte_len, FileWriter};
 
@@ -65,6 +69,7 @@ impl FileWriter {
             filter: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(self)
@@ -118,9 +123,10 @@ impl FileWriter {
     /// # Errors
     ///
     /// Returns `OxiH5Error::Format` if `fields` is empty, if two members share
-    /// a name or overlap, if a member runs past `record_size`, if a member's
-    /// type is not writable inline, or if `rows` does not match
-    /// `shape × record_size`.
+    /// a name or overlap, if a member runs past `record_size`, if a member
+    /// holds references or variable-length values — which
+    /// [`Self::create_dataset_from_values`] writes — or if `rows` does not
+    /// match `shape × record_size`.
     pub fn create_compound_dataset(
         &mut self,
         path: &str,
@@ -153,8 +159,9 @@ impl FileWriter {
     ///
     /// # Errors
     ///
-    /// Returns `OxiH5Error::Format` if `base` is not a writable fixed-size
-    /// type, if a sequence's byte length is not a multiple of the base type's
+    /// Returns `OxiH5Error::Format` if `base` holds references or
+    /// variable-length values, which [`Self::create_dataset_from_values`]
+    /// writes, if a sequence's byte length is not a multiple of the base type's
     /// width, or if `path` is malformed or its name is taken.
     pub fn create_vlen_sequence_dataset(
         &mut self,
@@ -162,8 +169,8 @@ impl FileWriter {
         base: &Dtype,
         sequences: &[Vec<u8>],
     ) -> Result<&mut Self, OxiH5Error> {
-        let base_elem = member_elem_type(base)?;
-        let width = base_elem.byte_size();
+        let encoded = dtype::vlen_sequence(base)?;
+        let width = encoded.vlen_width.unwrap_or(0);
         for (index, bytes) in sequences.iter().enumerate() {
             if width == 0 || bytes.len() % width != 0 {
                 return Err(OxiH5Error::Format(format!(
@@ -173,7 +180,6 @@ impl FileWriter {
                 )));
             }
         }
-        let encoded = dtype::vlen_sequence(base_elem)?;
 
         let (parent, name) = insertion_point(&mut self.root, path, "vlen-sequence dataset")?;
         parent.push_dataset(DatasetDesc {
@@ -187,6 +193,7 @@ impl FileWriter {
             filter: None,
             vlen_strings: None,
             vlen_seqs: Some(sequences.to_vec()),
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(self)
@@ -266,8 +273,9 @@ impl FileWriter {
     ///
     /// # Errors
     ///
-    /// Returns `OxiH5Error::Format` if `base` is not a writable fixed-size
-    /// type, if `array_dims` is empty or holds a zero, or if `data` does not
+    /// Returns `OxiH5Error::Format` if `base` holds references or
+    /// variable-length values, which [`Self::create_dataset_from_values`]
+    /// writes, if `array_dims` is empty or holds a zero, or if `data` does not
     /// match `shape` times the element size.
     pub fn create_array_dataset(
         &mut self,
@@ -277,7 +285,7 @@ impl FileWriter {
         data: &[u8],
         shape: &[usize],
     ) -> Result<&mut Self, OxiH5Error> {
-        let encoded = dtype::array(member_elem_type(base)?, array_dims)?;
+        let encoded = dtype::array(base, array_dims)?;
         self.add_structured_dataset(path, encoded, data.to_vec(), shape)
     }
 

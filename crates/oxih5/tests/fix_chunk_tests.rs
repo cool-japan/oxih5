@@ -322,59 +322,46 @@ fn b024_chunk_equal_to_fixed_dimension_is_allowed() {
 }
 
 // ---------------------------------------------------------------------------
-// R003 — the chunk-count cap fires before any tile is materialised
+// R003 — geometry is checked before any tile is materialised
 // ---------------------------------------------------------------------------
 
-/// A request for more than `2^24` chunks is refused from the geometry alone,
-/// before `payload::build` cuts and compresses a single tile.  The pre-fix path
-/// materialised every chunk first, taking seconds and gigabytes for a dataset
-/// whose data is a few megabytes; the guarded path errors effectively
-/// instantly.
+/// A chunk of 4 GiB, whose length the chunk index cannot hold, is refused from
+/// the geometry alone, before a tile of that size is allocated and compressed.
 #[test]
-fn r003_over_cap_chunk_count_errors_before_materialising() {
-    // 2^24 + 1 chunks of one byte each: over the cap by exactly one.
-    let n = (1usize << 24) + 1;
-    let data = vec![0u8; n];
+fn r003_too_large_chunk_errors_before_materialising() {
     let dt = Dtype::Int {
-        size: 1,
+        size: 2,
         signed: false,
         order: ByteOrder::Little,
     };
     let mut w = FileWriter::new();
-    w.create_dataset_unlimited("d", &[n], &[1], &dt, &data)
+    w.create_dataset_unlimited("d", &[4], &[1 << 31], &dt, &[0u8; 8])
         .expect("create stores the descriptor");
+    w.set_deflate("d", 6).expect("deflate");
 
     let start = Instant::now();
     let err = w
         .build_to_vec()
-        .expect_err("an over-cap chunk count must be refused");
+        .expect_err("a chunk of 4 GiB must be refused");
+    assert!(format!("{err}").contains("4 GiB"), "{err}");
     let elapsed = start.elapsed();
-
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("over the writer's limit"),
-        "the cap must be the reason: {msg}"
-    );
-    // The guard is O(rank); materialising 2^24 one-byte chunks would take far
-    // longer and allocate gigabytes.  A generous ceiling still distinguishes the
-    // two: the guarded path returns in milliseconds.
     assert!(
         elapsed.as_secs() < 5,
-        "the cap must fire before materialisation, not after: took {elapsed:?}"
+        "the check must come before materialisation, not after: took {elapsed:?}"
     );
 }
 
-/// A legitimately large chunk count just under the cap still builds — the guard
-/// refuses only the pathological case, never a real dataset.
+/// A legitimately large chunk count still builds — the guard refuses only the
+/// pathological case, never a real dataset.
 #[test]
 fn r003_under_cap_chunk_count_still_builds() {
     let values = i32_raw(4096);
     let mut w = FileWriter::new();
-    // 2048 chunks of two elements: a real multi-level index, well under the cap.
+    // 2048 chunks of two elements: a real multi-level index.
     w.create_dataset_unlimited("d", &[4096], &[2], &dt_i32(), &values)
         .expect("d");
     let path = std::env::temp_dir().join("oxih5_fix_chunk_r003_under.h5");
-    w.build(&path).expect("a sub-cap dataset builds");
+    w.build(&path).expect("builds");
     let f = File::open(&path).expect("open");
     let _ = std::fs::remove_file(&path);
     assert_eq!(

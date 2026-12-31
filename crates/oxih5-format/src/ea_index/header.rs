@@ -122,31 +122,50 @@ impl EaHeader {
             )));
         }
 
-        let sig = &file_data[base..base + 4];
-        if sig != b"EAHD" {
+        let header = Self::parse_bytes(&file_data[base..end], header_address)?;
+
+        // Every allocated slot occupies `element_size` bytes somewhere in the
+        // file, so a header claiming more than the file could ever hold is
+        // corrupt — reject it before any of it is walked.
+        // It is the last of the six counters between parameters and address.
+        let nelmts = read_u64(file_data, base + 52)?;
+        let capacity = (file_data.len() / header.element_size.max(1)) as u64;
+        if nelmts > capacity {
             return Err(OxiH5Error::Format(format!(
-                "EA: bad header signature {sig:?} at {base:#x}"
+                "EA: header claims {nelmts} elements of {} bytes, more than the \
+                 {} byte file can hold",
+                header.element_size,
+                file_data.len()
             )));
         }
-        let version = file_data[base + 4];
+
+        Ok(header)
+    }
+
+    /// Decode the [`EA_HEADER_LEN`] bytes of the header at `header_address`.
+    pub(crate) fn parse_bytes(bytes: &[u8], header_address: u64) -> Result<Self, OxiH5Error> {
+        let sig = &bytes[..4];
+        if sig != b"EAHD" {
+            return Err(OxiH5Error::Format(format!(
+                "EA: bad header signature {sig:?} at {header_address:#x}"
+            )));
+        }
+        let version = bytes[4];
         if version != 0 {
             return Err(OxiH5Error::Format(format!(
                 "EA: unsupported header version {version}"
             )));
         }
 
-        let client_id = file_data[base + 5];
-        let element_size = file_data[base + 6] as usize;
-        let max_nelmts_bits = file_data[base + 7];
-        let idx_blk_elmts = file_data[base + 8] as u64;
-        let data_blk_min_elmts = file_data[base + 9] as u64;
-        let sup_blk_min_data_ptrs = file_data[base + 10] as u64;
-        let max_dblk_page_nelmts_bits = file_data[base + 11];
+        let client_id = bytes[5];
+        let element_size = bytes[6] as usize;
+        let max_nelmts_bits = bytes[7];
+        let idx_blk_elmts = bytes[8] as u64;
+        let data_blk_min_elmts = bytes[9] as u64;
+        let sup_blk_min_data_ptrs = bytes[10] as u64;
+        let max_dblk_page_nelmts_bits = bytes[11];
 
-        // The header's six statistics counters; only "Number of Elements"
-        // (the sixth) is load-bearing here, as a bound on decoding work.
-        let nelmts = read_u64(file_data, base + 52)?;
-        let index_block_address = read_u64(file_data, base + EA_INDEX_BLOCK_ADDR_OFF)?;
+        let index_block_address = read_u64(bytes, EA_INDEX_BLOCK_ADDR_OFF)?;
 
         let client = classify_client(client_id, element_size)?;
 
@@ -179,18 +198,6 @@ impl EaHeader {
             )));
         }
         let dblk_page_nelmts = 1u64 << max_dblk_page_nelmts_bits;
-
-        // Every allocated slot occupies `element_size` bytes somewhere in the
-        // file, so a header claiming more than the file could ever hold is
-        // corrupt — reject it before any of it is walked.
-        let capacity = (file_data.len() / element_size.max(1)) as u64;
-        if nelmts > capacity {
-            return Err(OxiH5Error::Format(format!(
-                "EA: header claims {nelmts} elements of {element_size} bytes, more than the \
-                 {} byte file can hold",
-                file_data.len()
-            )));
-        }
 
         Ok(EaHeader {
             header_address,

@@ -145,6 +145,32 @@ impl ElementLocator {
         })
     }
 
+    /// Number of the element for the chunk at these offsets (in elements).
+    pub(crate) fn index_of(&self, offsets: &[u64]) -> Result<u64, OxiH5Error> {
+        let mut scaled: Vec<u64> = offsets
+            .iter()
+            .zip(&self.chunk_dims)
+            .map(|(o, c)| o / c)
+            .collect();
+        scaled[..=self.unlim_dim].rotate_right(1);
+        let inside = (1..scaled.len()).all(|d| {
+            let row = self.strides[d - 1] / self.strides[d];
+            scaled[d] < row
+        });
+        scaled
+            .iter()
+            .zip(&self.strides)
+            .try_fold(0u64, |acc, (s, stride)| {
+                acc.checked_add(s.checked_mul(*stride)?)
+            })
+            .filter(|_| inside)
+            .ok_or_else(|| {
+                OxiH5Error::Format(format!(
+                    "EA: the chunk at {offsets:?} is outside the maximum dimensions"
+                ))
+            })
+    }
+
     /// Chunk offsets (in elements) for array element `index`.
     ///
     /// Returns `Ok(None)` when the chunk lies outside the dataset's *current*

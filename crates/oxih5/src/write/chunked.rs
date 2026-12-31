@@ -28,6 +28,7 @@
 //! file.  The 2096 in that message is exactly `chunk_node_size(1)`, which is how
 //! the constant below was confirmed rather than guessed.
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
 use super::format::{fill_zero, write_u16_le, write_u32_le, write_u64_le};
@@ -36,7 +37,8 @@ use super::tree::DatasetDesc;
 
 /// Children one chunk B-tree node is sized for: `2 × btree_k[H5B_CHUNK]`.
 ///
-/// See the module documentation for why this is a constant and not a field.
+/// In a new file; [`super::btree_v1::NodeWidths`] has the number for an existing
+/// one. See the module documentation for why the superblock does not say it.
 pub(super) const CHUNK_NODE_MAX_CHILDREN: usize = 64;
 
 /// Size of the B-tree v1 node header: signature, type, level, entry count, and
@@ -62,10 +64,16 @@ const fn chunk_key_size(ndims: usize) -> usize {
 /// ```text
 /// header (24) | key[0] child[0] … key[63] child[63] | key[64]
 /// ```
+///
+/// This is for the default of 64 children.
+#[cfg(test)]
 pub(super) const fn chunk_node_size(ndims: usize) -> usize {
-    NODE_PREFIX
-        + (CHUNK_NODE_MAX_CHILDREN + 1) * chunk_key_size(ndims)
-        + CHUNK_NODE_MAX_CHILDREN * CHILD_SIZE
+    node_size(ndims, CHUNK_NODE_MAX_CHILDREN)
+}
+
+/// The same for nodes with room for `capacity` children.
+const fn node_size(ndims: usize, capacity: usize) -> usize {
+    NODE_PREFIX + (capacity + 1) * chunk_key_size(ndims) + capacity * CHILD_SIZE
 }
 
 // ---------------------------------------------------------------------------
@@ -95,13 +103,11 @@ pub(super) const fn chunk_node_size(ndims: usize) -> usize {
 /// zero in every chunk-index reader, or if a chunk extent exceeds a **fixed**
 /// (non-growable) dimension's extent, which libhdf5 rejects at create time
 /// (`chunk size must be <= maximum dimension size for fixed-sized dimensions`).
-/// Dimension 0 is exempt **only while it is unlimited** — the writer's growth
-/// dimension, where a chunk wider than the current extent is a whole-dataset
-/// tile with fill in the overhang, not a violation.  A fixed dimension 0 (a
-/// tiled dataset created with a bounded maxshape) is policed like any other, so
-/// a chunk cannot outgrow a maximum it can never reach.
+/// A dimension that can grow is measured by its largest extent instead, and one
+/// without a limit is exempt: a chunk wider than the current extent is then a
+/// tile with fill in the overhang, not a violation.
 pub(super) fn chunk_shape_of(ds: &DatasetDesc) -> Result<Vec<usize>, OxiH5Error> {
-    let Some((requested, unlimited_dim0)) = ds.chunked() else {
+    let Some((requested, max_shape)) = ds.chunked() else {
         return Ok(Vec::new());
     };
     if ds.shape.is_empty() {
@@ -133,18 +139,19 @@ pub(super) fn chunk_shape_of(ds: &DatasetDesc) -> Result<Vec<usize>, OxiH5Error>
                 ds.name
             )));
         }
-        // A chunk may exceed the growth dimension (dimension 0 only while it is
-        // unlimited) but not a fixed dimension whose extent can never rise to
-        // meet it — libhdf5 rejects that on `H5Dcreate`.  A zero-length fixed
-        // dimension holds no chunks, so its formal extent of 1 is not a real
-        // bound to police.
-        let is_growth_dim = d == 0 && unlimited_dim0;
-        if !is_growth_dim && extent > 0 && chunk > extent {
-            return Err(OxiH5Error::Format(format!(
-                "dataset '{}': chunk extent {chunk} on fixed dimension {d} exceeds its \
-                 size {extent}; libhdf5 rejects a chunk larger than a fixed dimension",
-                ds.name
-            )));
+        // A chunk may exceed the extent of a dimension that can grow, but not
+        // the largest extent it can grow to — libhdf5 rejects that on
+        // `H5Dcreate`.  A zero-length fixed dimension holds no chunks, so its
+        // formal extent of 1 is not a real bound to police.
+        match max_shape.of(d, extent) {
+            Some(max) if max > 0 && chunk > max => {
+                return Err(OxiH5Error::Format(format!(
+                    "dataset '{}': chunk extent {chunk} on fixed dimension {d} exceeds its \
+                     size {max}; libhdf5 rejects a chunk larger than a fixed dimension",
+                    ds.name
+                )));
+            }
+            _ => {}
         }
         shape.push(chunk);
     }
@@ -158,16 +165,26 @@ pub(super) fn chunk_shape_of(ds: &DatasetDesc) -> Result<Vec<usize>, OxiH5Error>
 /// # Errors
 ///
 /// Returns `OxiH5Error::Format` if a chunk extent or the element size does not
-/// fit the 32-bit on-disk field.
+/// fit the 32-bit on-disk field, or if a chunk has 4 GiB or more, whose length
+/// would not fit the chunk index.
 pub(super) fn layout_chunk_dims(
     chunk_shape: &[usize],
     elem_size: usize,
 ) -> Result<Vec<u32>, OxiH5Error> {
-    let mut dims = Vec::with_capacity(chunk_shape.len() + 1);
+    let mut dims: Vec<u32> = Vec::with_capacity(chunk_shape.len() + 1);
     for &extent in chunk_shape {
         dims.push(narrow("chunk dimension", extent)?);
     }
     dims.push(narrow("chunk element size", elem_size)?);
+    let size = dims
+        .iter()
+        .fold(1u64, |acc, &n| acc.saturating_mul(n.into()));
+    if size > u32::MAX.into() {
+        return Err(OxiH5Error::Format(format!(
+            "a chunk of shape {chunk_shape:?} with {elem_size}-byte elements has 4 GiB or more; \
+             HDF5 cannot store that"
+        )));
+    }
     Ok(dims)
 }
 
@@ -286,13 +303,19 @@ pub(super) fn chunk_count(shape: &[usize], chunk_shape: &[usize]) -> Result<usiz
     let mut total: u128 = 1;
     for &count in &counts {
         total = total.saturating_mul(count as u128);
-        if total > MAX_CHUNKS as u128 {
+        if total > MAX_CHUNKS {
             return Err(OxiH5Error::Format(format!(
                 "dataset needs at least {total} chunks, over the writer's limit of {MAX_CHUNKS}"
             )));
         }
     }
-    Ok(total as usize)
+    narrow_count(total)
+}
+
+/// A chunk count as an index.
+fn narrow_count(total: u128) -> Result<usize, OxiH5Error> {
+    usize::try_from(total)
+        .map_err(|_| OxiH5Error::Format(format!("dataset needs {total} chunks, too many to index")))
 }
 
 /// Every chunk origin, in elements, in the order the B-tree stores them.
@@ -373,7 +396,7 @@ struct NodeKey<'a> {
 /// The trailing element-offset dimension carries [`NodeKey::elem_offset`] — 0
 /// for a data chunk, `elem_size` for a rightmost-node terminal — matching
 /// libhdf5 byte for byte.
-fn write_key(buf: &mut [u8], at: usize, key: NodeKey<'_>) {
+fn write_key(buf: &mut dyn Buf, at: usize, key: NodeKey<'_>) {
     write_u32_le(buf, at, key.nbytes);
     write_u32_le(buf, at + 4, key.filter_mask);
     for (d, &offset) in key.offsets.iter().enumerate() {
@@ -384,7 +407,7 @@ fn write_key(buf: &mut [u8], at: usize, key: NodeKey<'_>) {
 }
 
 /// Write one chunk B-tree node at `addr`; returns bytes written, always
-/// [`chunk_node_size`].
+/// [`node_size`].
 ///
 /// `keys[i]` is the **inclusive lower bound** of `children[i]` and `terminal`
 /// the **exclusive upper bound** of the whole node — the direction
@@ -398,14 +421,15 @@ fn write_key(buf: &mut [u8], at: usize, key: NodeKey<'_>) {
 /// # Errors
 ///
 /// Returns `OxiH5Error::Format` if the node holds more children than
-/// [`CHUNK_NODE_MAX_CHILDREN`], if the counts do not agree, if the level or
+/// `capacity`, if the counts do not agree, if the level or
 /// child count does not fit its on-disk field, or if a key does not have one
 /// offset per dimension.
 #[allow(clippy::too_many_arguments)]
 fn write_node(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     addr: usize,
     ndims: usize,
+    capacity: usize,
     level: usize,
     left_sibling: u64,
     right_sibling: u64,
@@ -413,10 +437,10 @@ fn write_node(
     keys: &[NodeKey<'_>],
     terminal: NodeKey<'_>,
 ) -> Result<usize, OxiH5Error> {
-    if children.len() > CHUNK_NODE_MAX_CHILDREN || children.len() != keys.len() {
+    if children.len() > capacity || children.len() != keys.len() {
         return Err(OxiH5Error::Format(format!(
             "internal writer error: chunk B-tree node with {} children and {} keys, \
-             capacity {CHUNK_NODE_MAX_CHILDREN}",
+             capacity {capacity}",
             children.len(),
             keys.len()
         )));
@@ -430,7 +454,7 @@ fn write_node(
         }
     }
 
-    let total = chunk_node_size(ndims);
+    let total = node_size(ndims, capacity);
     fill_zero(buf, addr, total);
 
     buf[addr..addr + 4].copy_from_slice(b"TREE");
@@ -464,17 +488,16 @@ fn write_node(
 
 /// Deepest chunk B-tree the writer will build.
 ///
-/// Structural insurance only: [`MAX_CHUNKS`] bites first.  Level *L* addresses
-/// `64^(L+1)` chunks — 64, then 4 096, then 262 144, then 16.7 million — so
-/// four levels already cover everything [`MAX_CHUNKS`] permits.
-const MAX_CHUNK_LEVELS: usize = 8;
+/// What [`MAX_CHUNKS`] take when a file's nodes have only two children. With the
+/// default of 64, level *L* addresses `64^(L+1)` chunks — 64, then 4 096, then
+/// 262 144, then 16.7 million, and so on.
+const MAX_CHUNK_LEVELS: usize = 48;
 
 /// Largest number of chunks the writer will index for one dataset.
 ///
-/// A resource guard rather than a format limit: 16.7 million chunks is a
-/// multi-gigabyte image and a quarter of a million index nodes, so refusing up
-/// front turns an out-of-memory abort into a typed error.
-const MAX_CHUNKS: usize = 1 << 24;
+/// Every chunk contains an element that the caller has in memory, so the
+/// data runs out long before.
+const MAX_CHUNKS: u128 = 1 << 48;
 
 /// The planned chunk index of one dataset: levels of fixed-width B-tree nodes,
 /// leaves first.
@@ -483,6 +506,8 @@ const MAX_CHUNKS: usize = 1 << 24;
 /// can reserve space in the same step that computes it — then given its
 /// addresses by [`ChunkTree::assign`], then emitted by [`ChunkTree::write`].
 pub(super) struct ChunkTree {
+    /// Most children of a node.
+    capacity: usize,
     /// Real dataset rank; the key width follows from it.
     ndims: usize,
     /// Element size in bytes; the terminal key's element pseudo-dimension.
@@ -513,18 +538,20 @@ impl ChunkTree {
     /// `elem_size` is the dataset element size, carried only so that
     /// [`ChunkTree::write`] can set the terminal key's element pseudo-dimension
     /// to it — the one field that lets an even-grid corner chunk still sort
-    /// below the bound that closes its node.
+    /// below the bound that closes its node. `capacity` is how many children the
+    /// file's chunk B-tree nodes have room for.
     pub(super) fn plan(
         ndims: usize,
         n_chunks: usize,
         elem_size: usize,
+        capacity: usize,
     ) -> Result<Self, OxiH5Error> {
-        if n_chunks > MAX_CHUNKS {
+        if n_chunks as u128 > MAX_CHUNKS {
             return Err(OxiH5Error::Format(format!(
                 "dataset needs {n_chunks} chunks, over the writer's limit of {MAX_CHUNKS}"
             )));
         }
-        let mut nodes = n_chunks.div_ceil(CHUNK_NODE_MAX_CHILDREN).max(1);
+        let mut nodes = n_chunks.div_ceil(capacity).max(1);
         let mut levels = vec![nodes];
         while nodes > 1 {
             if levels.len() >= MAX_CHUNK_LEVELS {
@@ -532,10 +559,11 @@ impl ChunkTree {
                     "chunk B-tree for {n_chunks} chunks would exceed {MAX_CHUNK_LEVELS} levels"
                 )));
             }
-            nodes = nodes.div_ceil(CHUNK_NODE_MAX_CHILDREN);
+            nodes = nodes.div_ceil(capacity);
             levels.push(nodes);
         }
         Ok(Self {
+            capacity,
             ndims,
             elem_size,
             n_chunks,
@@ -547,12 +575,12 @@ impl ChunkTree {
 
     /// Total bytes the tree's nodes occupy.
     pub(super) fn bytes(&self) -> usize {
-        self.levels.iter().sum::<usize>() * chunk_node_size(self.ndims)
+        self.levels.iter().sum::<usize>() * node_size(self.ndims, self.capacity)
     }
 
     /// Place the planned nodes from `base`, leaves first.
     pub(super) fn assign(&mut self, base: usize) {
-        let node_size = chunk_node_size(self.ndims);
+        let node_size = node_size(self.ndims, self.capacity);
         let mut addr = base;
         for (slot, &count) in self.level_addr.iter_mut().zip(self.levels.iter()) {
             *slot = addr;
@@ -587,7 +615,7 @@ impl ChunkTree {
     /// overflows its on-disk width.
     pub(super) fn write(
         &self,
-        buf: &mut [u8],
+        buf: &mut dyn Buf,
         entries: &[ChunkEntry],
         end_offsets: &[u64],
     ) -> Result<usize, OxiH5Error> {
@@ -606,7 +634,7 @@ impl ChunkTree {
             )));
         }
 
-        let node_size = chunk_node_size(self.ndims);
+        let node_size = node_size(self.ndims, self.capacity);
         // The bound that closes the rightmost node of every level: real offsets
         // from `end_offsets`, and the element pseudo-dimension set to the
         // element size the way libhdf5 seeds its right key.
@@ -634,13 +662,13 @@ impl ChunkTree {
 
         let mut wrote = 0usize;
         for (level, &base) in self.level_addr.iter().enumerate() {
-            let n_nodes = children.len().div_ceil(CHUNK_NODE_MAX_CHILDREN).max(1);
+            let n_nodes = children.len().div_ceil(self.capacity).max(1);
             let mut next_children = Vec::with_capacity(n_nodes);
             let mut next_keys = Vec::with_capacity(n_nodes);
 
             for i in 0..n_nodes {
-                let lo = i * CHUNK_NODE_MAX_CHILDREN;
-                let hi = ((i + 1) * CHUNK_NODE_MAX_CHILDREN).min(children.len());
+                let lo = i * self.capacity;
+                let hi = ((i + 1) * self.capacity).min(children.len());
                 let addr = base + i * node_size;
                 // Siblings are linked within a level only; the ends are
                 // undefined.  Neither oxih5's reader nor `H5B_find` follows
@@ -664,6 +692,7 @@ impl ChunkTree {
                     buf,
                     addr,
                     self.ndims,
+                    self.capacity,
                     level,
                     left,
                     right,
@@ -695,15 +724,16 @@ impl ChunkTree {
 mod tests {
     use super::*;
     use crate::write::elem::ElemType;
-    use crate::write::tree::Storage;
+    use crate::write::refs::ValueRefs;
+    use crate::write::tree::{MaxShape, Storage};
 
     fn chunked(shape: &[usize], chunk_shape: &[usize]) -> DatasetDesc {
-        chunked_with(shape, chunk_shape, true)
+        chunked_with(shape, chunk_shape, MaxShape::UnlimitedDim0)
     }
 
     /// A chunked dataset whose dimension-0 growth flag is chosen explicitly, so
     /// the fixed-maxshape path can be exercised beside the unlimited one.
-    fn chunked_with(shape: &[usize], chunk_shape: &[usize], unlimited_dim0: bool) -> DatasetDesc {
+    fn chunked_with(shape: &[usize], chunk_shape: &[usize], max_shape: MaxShape) -> DatasetDesc {
         DatasetDesc {
             name: "ds".to_string(),
             raw: Vec::new(),
@@ -712,12 +742,13 @@ mod tests {
             attrs: Vec::new(),
             storage: Storage::Chunked {
                 chunk_shape: chunk_shape.to_vec(),
-                unlimited_dim0,
+                max_shape,
             },
             filter: None,
             dtype: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         }
     }
@@ -788,23 +819,24 @@ mod tests {
     /// whole-dataset growth tile and is allowed.
     #[test]
     fn a_fixed_dimension_zero_refuses_an_oversized_chunk() {
-        let err = chunk_shape_of(&chunked_with(&[4], &[8], false))
+        let err = chunk_shape_of(&chunked_with(&[4], &[8], MaxShape::Fixed))
             .expect_err("a chunk wider than a fixed dim0 is illegal");
         assert!(format!("{err}").contains("fixed dimension 0"), "{err}");
 
         // Unlimited dim0 keeps the whole-dataset-tile behaviour.
         assert_eq!(
-            chunk_shape_of(&chunked_with(&[4], &[8], true)).expect("unlimited dim0"),
+            chunk_shape_of(&chunked_with(&[4], &[8], MaxShape::UnlimitedDim0))
+                .expect("unlimited dim0"),
             vec![8]
         );
         // A fixed dim0 whose chunk fits (or exactly equals the extent) is fine —
         // this is the ordinary fixed-maxshape tiled dataset.
         assert_eq!(
-            chunk_shape_of(&chunked_with(&[8], &[2], false)).expect("fixed tiled"),
+            chunk_shape_of(&chunked_with(&[8], &[2], MaxShape::Fixed)).expect("fixed tiled"),
             vec![2]
         );
         assert_eq!(
-            chunk_shape_of(&chunked_with(&[8], &[8], false)).expect("fixed whole"),
+            chunk_shape_of(&chunked_with(&[8], &[8], MaxShape::Fixed)).expect("fixed whole"),
             vec![8]
         );
     }
@@ -882,7 +914,8 @@ mod tests {
         entries: &[ChunkEntry],
         end: &[u64],
     ) -> (Vec<u8>, ChunkTree) {
-        let mut tree = ChunkTree::plan(ndims, entries.len(), elem).expect("plan");
+        let mut tree =
+            ChunkTree::plan(ndims, entries.len(), elem, CHUNK_NODE_MAX_CHILDREN).expect("plan");
         tree.assign(0);
         let mut buf = vec![0xAAu8; tree.bytes() + 16];
         assert_eq!(
@@ -959,7 +992,7 @@ mod tests {
 
     #[test]
     fn mismatched_offset_vectors_are_refused() {
-        let mut tree = ChunkTree::plan(2, 1, 8).expect("plan");
+        let mut tree = ChunkTree::plan(2, 1, 8, CHUNK_NODE_MAX_CHILDREN).expect("plan");
         tree.assign(0);
         let mut buf = vec![0u8; tree.bytes()];
 
@@ -985,7 +1018,11 @@ mod tests {
     /// wide at the top.
     #[test]
     fn tree_depth_follows_the_chunk_count() {
-        let levels = |n: usize| ChunkTree::plan(1, n, 4).expect("plan").levels;
+        let levels = |n: usize| {
+            ChunkTree::plan(1, n, 4, CHUNK_NODE_MAX_CHILDREN)
+                .expect("plan")
+                .levels
+        };
         assert_eq!(levels(0), vec![1], "an empty index still owns a leaf");
         assert_eq!(levels(1), vec![1]);
         assert_eq!(levels(64), vec![1], "exactly one full leaf");
@@ -994,7 +1031,7 @@ mod tests {
         assert_eq!(levels(4097), vec![65, 2, 1]);
 
         // Sizes and the root address follow from the level list.
-        let mut tree = ChunkTree::plan(1, 65, 4).expect("plan");
+        let mut tree = ChunkTree::plan(1, 65, 4, CHUNK_NODE_MAX_CHILDREN).expect("plan");
         tree.assign(1000);
         assert_eq!(tree.bytes(), 3 * chunk_node_size(1));
         assert_eq!(
@@ -1003,7 +1040,11 @@ mod tests {
             "the root is the *last* level; pointing the layout message at the \
              first leaf would hide every chunk but the first 64"
         );
-        assert!(ChunkTree::plan(1, MAX_CHUNKS + 1, 4).is_err());
+        assert_eq!(levels(1 << 25).len(), 5);
+        assert!(ChunkTree::plan(1, MAX_CHUNKS as usize + 1, 4, CHUNK_NODE_MAX_CHILDREN).is_err());
+        assert_eq!(chunk_count(&[1 << 25], &[1]).expect("count"), 1 << 25);
+        assert!(chunk_count(&[1 << 25, 1 << 25], &[1, 1]).is_err());
+        assert!(chunk_count(&[usize::MAX, usize::MAX, usize::MAX], &[1, 1, 1]).is_err());
     }
 
     /// A two-level tree's keys must bracket its children correctly.
@@ -1218,6 +1259,7 @@ mod tests {
                 &mut buf,
                 0,
                 1,
+                CHUNK_NODE_MAX_CHILDREN,
                 0,
                 UNDEFINED_ADDR,
                 UNDEFINED_ADDR,

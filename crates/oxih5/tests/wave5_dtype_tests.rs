@@ -79,7 +79,7 @@ fn a_compound_dataset_matches_libhdf5_and_round_trips() {
     assert_eq!(ds.shape, vec![3]);
     assert_eq!(ds.data, rows, "the row bytes are stored verbatim");
 
-    let Dtype::Compound { fields: parsed } = &ds.dtype else {
+    let Dtype::Compound { fields: parsed, .. } = &ds.dtype else {
         panic!("expected a compound, got {:?}", ds.dtype);
     };
     assert_eq!(parsed.len(), 2);
@@ -133,7 +133,7 @@ fn a_padded_record_keeps_the_offsets_it_was_given() {
 
     let f = oxih5::open(&path).expect("open");
     let ds = f.dataset("rec").expect("rec");
-    let Dtype::Compound { fields: parsed } = &ds.dtype else {
+    let Dtype::Compound { fields: parsed, .. } = &ds.dtype else {
         panic!("expected a compound");
     };
     assert_eq!(parsed[1].offset, 8, "the four-byte hole is preserved");
@@ -170,7 +170,7 @@ fn a_compound_may_hold_a_fixed_length_string_member() {
 
     let f = oxih5::open(&path).expect("open");
     let ds = f.dataset("log").expect("log");
-    let Dtype::Compound { fields: parsed } = &ds.dtype else {
+    let Dtype::Compound { fields: parsed, .. } = &ds.dtype else {
         panic!("expected a compound");
     };
     assert!(matches!(
@@ -380,26 +380,25 @@ fn ragged_and_string_vlen_datasets_share_one_global_heap() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A ragged dataset has no raw data area to tile, filter or inline, so every
-/// storage-modifying entry point refuses it rather than producing a file whose
-/// references a reader cannot follow.
+/// The elements of a ragged dataset are references into the global heap. They
+/// can be tiled and filtered, but not inlined in the object header.
 #[test]
-fn a_ragged_dataset_refuses_tiling_filtering_and_compaction() {
+fn a_ragged_dataset_can_be_filtered_but_not_compact() {
     let mut w = FileWriter::new();
-    w.create_vlen_i32_dataset("/rows", &[vec![1, 2]])
+    w.create_vlen_i32_dataset("/rows", &[vec![1, 2], vec![], vec![3]])
         .expect("ragged");
-    assert!(w.set_deflate("rows", 6).is_err(), "deflate");
-    assert!(w.set_shuffle("rows").is_err(), "shuffle");
-    assert!(w.set_fletcher32("rows").is_err(), "fletcher32");
-    assert!(w.set_chunking("rows", &[1]).is_err(), "chunking");
     assert!(w.set_compact("rows").is_err(), "compact");
-    // The dataset survives every refusal unchanged.
+    w.set_chunking("rows", &[2]).expect("chunking");
+    w.set_shuffle("rows").expect("shuffle");
+    w.set_deflate("rows", 6).expect("deflate");
+    w.set_fletcher32("rows").expect("fletcher32");
     let bytes = w.build_to_vec().expect("build");
     let f = oxih5::File::open_from_bytes(&bytes).expect("open");
-    assert!(matches!(
-        f.dataset("rows").expect("rows").dtype,
-        Dtype::VarLen { .. }
-    ));
+    let row = |values: &[i64]| Value::Sequence(values.iter().map(|&v| Value::Int(v)).collect());
+    assert_eq!(
+        f.dataset_vlen_sequences("rows").expect("rows"),
+        [row(&[1, 2]), row(&[]), row(&[3])]
+    );
 }
 
 // ---------------------------------------------------------------------------

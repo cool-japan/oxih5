@@ -2,6 +2,8 @@
 //! machinery.  Split out of `elem.rs` to keep that file under the
 //! 2000-line limit; wired back in via `#[path = "elem_tests.rs"] mod tests`.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// Render a datatype body into a fresh, zeroed buffer.
@@ -352,7 +354,7 @@ fn obj_refs_keep_their_length_through_resolution() {
     let mut map: HashMap<String, u64> = HashMap::new();
     map.insert("lat".to_string(), 0x1234);
     map.insert("grp/lon".to_string(), 0x5678);
-    fill_obj_refs(&mut resolved, &map).expect("both targets exist");
+    fill_obj_refs(&mut resolved, &|p| map.get(p).copied()).expect("both targets exist");
 
     assert_eq!(resolved[0].body_size(), before, "sizing must be stable");
     match &resolved[0].kind {
@@ -378,7 +380,7 @@ fn an_unresolvable_obj_ref_is_reported_not_silently_undefined() {
     let mut map: HashMap<String, u64> = HashMap::new();
     map.insert("lat".to_string(), 0x1234);
 
-    let err = fill_obj_refs(&mut resolved, &map).expect_err("must refuse");
+    let err = fill_obj_refs(&mut resolved, &|p| map.get(p).copied()).expect_err("must refuse");
     let msg = format!("{err}");
     assert!(msg.contains("'typo'"), "must name the target: {msg}");
     assert!(msg.contains("DIMENSION_LIST"), "must name the attr: {msg}");
@@ -394,7 +396,7 @@ fn obj_ref_targets_may_be_written_absolutely() {
     let mut resolved = resolve_attrs(&descs);
     let mut map: HashMap<String, u64> = HashMap::new();
     map.insert("a/b/x".to_string(), 0x99);
-    fill_obj_refs(&mut resolved, &map).expect("absolute target");
+    fill_obj_refs(&mut resolved, &|p| map.get(p).copied()).expect("absolute target");
     match &resolved[0].kind {
         ResolvedAttrKind::ObjRefs { addrs, .. } => assert_eq!(addrs, &[0x99]),
         _ => panic!("expected ObjRefs"),
@@ -838,7 +840,7 @@ fn ref_index_datatype_matches_netcdf_reference_list() {
     // The reader must decode both named members at their offsets.
     let got = oxih5_format::datatype::parse_datatype(&buf).expect("reader parses compound");
     match got {
-        Dtype::Compound { fields } => {
+        Dtype::Compound { fields, .. } => {
             assert_eq!(fields.len(), 2);
             assert_eq!(fields[0].name, "dataset");
             assert_eq!(fields[0].offset, 0);
@@ -958,7 +960,7 @@ fn vlen_objref_without_heap_placement_is_reported() {
     let mut resolved = resolve_attrs(&descs);
     let mut map: HashMap<String, u64> = HashMap::new();
     map.insert("lat".to_string(), 0x200);
-    fill_obj_refs(&mut resolved, &map).expect("addresses resolve");
+    fill_obj_refs(&mut resolved, &|p| map.get(p).copied()).expect("addresses resolve");
     // Deliberately skip register/fill: the payload was never placed.
     let mut buf = vec![0u8; resolved[0].body_size() + 64];
     let err = resolved[0]
@@ -989,7 +991,7 @@ fn vlen_objref_heap_round_trip_lays_out_references() {
     let mut map: HashMap<String, u64> = HashMap::new();
     map.insert("lat".to_string(), 0x0000_0000_0000_0111);
     map.insert("lon".to_string(), 0x0000_0000_0000_0222);
-    fill_obj_refs(&mut resolved, &map).expect("addresses resolve");
+    fill_obj_refs(&mut resolved, &|p| map.get(p).copied()).expect("addresses resolve");
 
     let mut gcol = GlobalHeapWriter::new();
     register_vlen_objref_heap(&mut resolved, &mut gcol);

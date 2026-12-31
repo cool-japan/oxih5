@@ -164,39 +164,68 @@ impl GlobalHeapWriter {
     /// collections at consecutive file addresses and uses the map to fill in
     /// every vlen reference's `(heap_addr, obj_idx)`.
     pub fn build_collections(self) -> (Vec<Vec<u8>>, Vec<HeapObjectLocation>) {
+        let (_, locations) = self.layout();
         let mut collections: Vec<Vec<u8>> = Vec::new();
+        let mut objects = self.objects.iter().zip(&locations).peekable();
+        while let Some(&(_, first)) = objects.peek() {
+            let mut current: Vec<&[u8]> = Vec::new();
+            while let Some((object, _)) =
+                objects.next_if(|(_, at)| at.collection == first.collection)
+            {
+                current.push(object);
+            }
+            collections.push(serialize_collection(&current));
+        }
+        (collections, locations)
+    }
+
+    /// Where every object will be, and the byte size of each collection.
+    ///
+    /// Only the *lengths* of the objects matter here, so this can run before
+    /// their contents are final: an object that holds references to other heap
+    /// objects is stored with placeholders, and filled in through
+    /// [`Self::object_mut`] once this has said where those objects are.
+    /// [`Self::build_collections`] produces exactly this layout.
+    pub fn layout(&self) -> (Vec<usize>, Vec<HeapObjectLocation>) {
+        let mut sizes: Vec<usize> = Vec::new();
         let mut locations: Vec<HeapObjectLocation> = Vec::with_capacity(self.objects.len());
 
-        // Objects assigned to the collection currently being filled.
-        let mut current: Vec<&[u8]> = Vec::new();
-        // Content bytes used so far in `current` (header included).
+        // Objects in, and content bytes used of (header included), the
+        // collection currently being filled.
+        let mut count = 0usize;
         let mut content_used = COLLECTION_HEADER;
 
         for obj in &self.objects {
             let need = align8_usize(OBJECT_HEADER.saturating_add(obj.len()));
-            let would_use = content_used.saturating_add(need);
-            let over_size = would_use > H5HG_MAXSIZE;
-            let over_count = current.len() >= MAX_OBJECTS_PER_COLLECTION;
+            let over_size = content_used.saturating_add(need) > H5HG_MAXSIZE;
+            let over_count = count >= MAX_OBJECTS_PER_COLLECTION;
 
-            if !current.is_empty() && (over_size || over_count) {
-                collections.push(serialize_collection(&current));
-                current.clear();
+            if count > 0 && (over_size || over_count) {
+                sizes.push(collection_size(content_used));
+                count = 0;
                 content_used = COLLECTION_HEADER;
             }
 
+            count += 1;
             locations.push(HeapObjectLocation {
-                collection: collections.len() as u32,
-                index: (current.len() + 1) as u32,
+                collection: sizes.len() as u32,
+                index: count as u32,
             });
-            current.push(obj);
             content_used = content_used.saturating_add(need);
         }
 
-        if !current.is_empty() {
-            collections.push(serialize_collection(&current));
+        if count > 0 {
+            sizes.push(collection_size(content_used));
         }
 
-        (collections, locations)
+        (sizes, locations)
+    }
+
+    /// The bytes of the object with this 1-based ordinal, to fill in
+    /// placeholders; the length is fixed.
+    pub fn object_mut(&mut self, ordinal: u32) -> Option<&mut [u8]> {
+        let index = (ordinal as usize).checked_sub(1)?;
+        self.objects.get_mut(index).map(Vec::as_mut_slice)
     }
 
     /// Serialise every stored object into a single GCOL collection.
@@ -520,12 +549,14 @@ mod tests {
 
         // Every location points at a real collection, a valid index, and the
         // right string.
+        let heaps: Vec<GlobalHeap> = collections
+            .iter()
+            .map(|c| GlobalHeap::parse(c, 0).expect("parse split collection"))
+            .collect();
         for (i, loc) in locations.iter().enumerate() {
             assert!((loc.collection as usize) < collections.len());
             assert!(loc.index >= 1 && (loc.index as usize) <= MAX_OBJECTS_PER_COLLECTION);
-            let heap = GlobalHeap::parse(&collections[loc.collection as usize], 0)
-                .expect("parse split collection");
-            let got = heap
+            let got = heaps[loc.collection as usize]
                 .object(loc.index as u16)
                 .expect("obj in split collection");
             assert_eq!(got, format!("item-{i:04}").as_bytes());
@@ -552,5 +583,39 @@ mod tests {
         let heap = GlobalHeap::parse(&collections[big_loc.collection as usize], 0).expect("parse");
         assert_eq!(heap.object(1).expect("big").len(), 100_000);
         assert!(collections[big_loc.collection as usize].len() > H5HG_MAXSIZE);
+    }
+
+    /// `layout` must agree with what `build_collections` writes, whatever the
+    /// reason for starting a new collection.
+    #[test]
+    fn layout_matches_the_collections_that_are_built() {
+        let sizes_of = |lens: &[usize]| {
+            let mut w = GlobalHeapWriter::new();
+            for &len in lens {
+                w.write_bytes(&vec![7u8; len]);
+            }
+            let (sizes, planned) = w.layout();
+            let (collections, locations) = w.build_collections();
+            assert_eq!(planned, locations);
+            assert_eq!(sizes, collections.iter().map(Vec::len).collect::<Vec<_>>());
+            sizes
+        };
+        assert!(sizes_of(&[]).is_empty());
+        assert_eq!(sizes_of(&[0, 1, 9]), vec![4096]);
+        assert_eq!(sizes_of(&[5000]), vec![8192]);
+        assert_eq!(sizes_of(&[40_000, 40_000]), vec![65536, 65536]);
+        assert_eq!(sizes_of(&[8, 100_000, 8]), vec![4096, 100_032, 4096]);
+        assert_eq!(sizes_of(&vec![0; 5000]).len(), 2);
+    }
+
+    #[test]
+    fn an_object_can_be_filled_in_after_the_layout() {
+        let mut w = GlobalHeapWriter::new();
+        let ordinal = w.write_bytes(&[0; 4]);
+        w.object_mut(ordinal).unwrap().copy_from_slice(b"late");
+        assert!(w.object_mut(0).is_none());
+        assert!(w.object_mut(ordinal + 1).is_none());
+        let heap = GlobalHeap::parse(&w.build(), 0).unwrap();
+        assert_eq!(heap.object(1).unwrap(), b"late");
     }
 }

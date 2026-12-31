@@ -664,12 +664,12 @@ impl NcFileWriter {
         // C11: classic mode — write _nc3_strict on root group.
         // ------------------------------------------------------------------
         if self.classic_mode {
-            writer.write_root_str_attr("_nc3_strict", "");
+            writer.write_root_str_attr("_nc3_strict", "")?;
         }
 
         // Forward any user-supplied root group attributes.
         for (name, val) in &self.root_str_attrs {
-            writer.write_root_str_attr(name, val);
+            writer.write_root_str_attr(name, val)?;
         }
 
         // ------------------------------------------------------------------

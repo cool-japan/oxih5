@@ -25,6 +25,19 @@ const OCHK_SIGNATURE: &[u8; 4] = b"OCHK";
 pub struct Message {
     pub msg_type: u16,
     pub data: Vec<u8>,
+    /// Message flags; bit 1 marks a message that is stored elsewhere.
+    pub flags: u8,
+    /// Position among the object's attributes in the order in which they were
+    /// made; only in version-2 headers that track it, and 0 for other messages.
+    pub creation_order: Option<u16>,
+}
+
+impl Message {
+    /// Whether `data` only says where the message is. [`parse_messages`] has
+    /// replaced such data already; [`parse_raw_messages`] returns it as it is.
+    pub fn is_shared(&self) -> bool {
+        self.flags & 0x02 != 0
+    }
 }
 
 /// Parse all messages from an object header at the given file offset.
@@ -79,7 +92,20 @@ pub struct Message {
 /// [4       2]    Creation order (u16 LE) — only present if OHDR flag bit 2 set
 ///  4 or 6  N     Message data (N = data size, NOT padded)
 /// ```
+///
+/// A message that is stored elsewhere, such as a committed datatype, is fetched
+/// from there.
 pub fn parse_messages(file_data: &[u8], offset: u64) -> Result<Vec<Message>, OxiH5Error> {
+    let mut messages = parse_raw_messages(file_data, offset)?;
+    for message in messages.iter_mut().filter(|m| m.is_shared()) {
+        message.data = crate::shared::resolve(file_data, message.msg_type, &message.data)?;
+        message.flags &= !0x02;
+    }
+    Ok(messages)
+}
+
+/// Like [`parse_messages`], but leave shared messages unresolved.
+pub fn parse_raw_messages(file_data: &[u8], offset: u64) -> Result<Vec<Message>, OxiH5Error> {
     let off = usize::try_from(offset).map_err(|_| {
         OxiH5Error::Corrupted(format!(
             "object header offset {offset} exceeds addressable range"
@@ -205,6 +231,8 @@ fn parse_v1_message_block(
             )));
         }
 
+        let pos_flags = pos + 4;
+
         // Advance past this message (body is padded to 8-byte boundary).
         let aligned_size = (msg_size + 7) & !7;
         pos += 8 + aligned_size;
@@ -227,6 +255,8 @@ fn parse_v1_message_block(
                 messages.push(Message {
                     msg_type,
                     data: file_data[body_start..body_end].to_vec(),
+                    flags: file_data[pos_flags],
+                    creation_order: None,
                 });
             }
         }
@@ -354,7 +384,13 @@ fn parse_v2_block(
         let chunk0_size = read_var_int(file_data, p, chunk_size_field_width)?;
         p += chunk_size_field_width;
 
-        (p, p + chunk0_size as usize, track_co)
+        let end = usize::try_from(chunk0_size)
+            .ok()
+            .and_then(|n| p.checked_add(n))
+            .ok_or_else(|| {
+                OxiH5Error::Format(format!("ohdr v2: a first chunk of {chunk0_size} bytes"))
+            })?;
+        (p, end, track_co)
     } else if sig == Some(OCHK_SIGNATURE) {
         // --- OCHK continuation block (defensive fallback) ---
         // In normal operation `parse_v2_block` is only ever invoked on the main
@@ -444,6 +480,12 @@ fn parse_v2_block(
             messages.push(Message {
                 msg_type: msg_type as u16,
                 data: file_data[data_start..data_end].to_vec(),
+                flags: file_data[pos + 3],
+                creation_order: if track_creation_order {
+                    Some(read_u16_le(file_data, pos + 4)?)
+                } else {
+                    None
+                },
             });
         }
 
@@ -511,8 +553,9 @@ fn parse_v2_ochk_block(
 
     // Messages occupy bytes [base+4 .. base + cont_length - 4]
     // (last 4 bytes of the cont_length block are the checksum)
-    let msg_area_end = (block_start + cont_length).saturating_sub(4) as usize;
-    let msg_area_end = msg_area_end.min(file_data.len());
+    let msg_area_end = block_start.saturating_add(cont_length).saturating_sub(4);
+    let msg_area_end =
+        usize::try_from(msg_area_end).map_or(file_data.len(), |end| end.min(file_data.len()));
 
     let mut pos = base4; // skip OCHK signature
 
@@ -568,6 +611,12 @@ fn parse_v2_ochk_block(
             messages.push(Message {
                 msg_type: msg_type as u16,
                 data: file_data[data_start..data_end].to_vec(),
+                flags: file_data[pos + 3],
+                creation_order: if track_creation_order {
+                    Some(read_u16_le(file_data, pos + 4)?)
+                } else {
+                    None
+                },
             });
         }
 
@@ -981,5 +1030,26 @@ mod tests {
         assert!(!msgs.is_empty());
         assert_eq!(msgs[0].msg_type, 0x0002);
         assert_eq!(msgs[0].data.len(), 18);
+    }
+
+    /// Both sizes come from the file, and adding them to a position overflowed.
+    #[test]
+    fn v2_block_sizes_near_the_integer_limit_do_not_overflow() {
+        // A first chunk whose size takes 8 bytes.
+        let mut first = b"OHDR\x02\x03".to_vec();
+        first.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_messages(&first, 0).is_err());
+
+        // A continuation of the greatest length: messages(20) = type, size(2),
+        // flags, address(8), length(8).
+        let mut next = b"OHDR\x02\x00\x14\x10\x10\x00\x00".to_vec();
+        let at = next.len() as u64 + 16 + 4;
+        next.extend_from_slice(&at.to_le_bytes());
+        next.extend_from_slice(&u64::MAX.to_le_bytes());
+        next.extend_from_slice(&[0; 4]);
+        next.extend_from_slice(b"OCHK\x05\x01\x00\x00\x07");
+        let messages = parse_messages(&next, 0).expect("header");
+        assert_eq!(messages.len(), 1);
+        assert_eq!((messages[0].msg_type, &messages[0].data[..]), (5, &[7][..]));
     }
 }

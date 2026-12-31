@@ -10,6 +10,7 @@
 //!   0x0011 = Symbol Table
 
 use crate::datatype::parse_datatype as parse_datatype_from_body;
+use crate::numbers::StoredNumbers;
 use crate::superblock::{read_u16_le, read_u32_le, read_u64_le};
 use oxih5_core::{Attribute, Dataspace, Dtype, FilterInfo, FilterPipeline, OxiH5Error};
 
@@ -221,7 +222,10 @@ pub struct SingleChunkInfo {
 /// Parsed data layout — either contiguous, compact (inline), chunked, or virtual.
 #[derive(Debug, Clone)]
 pub enum LayoutInfo {
-    /// Raw data stored at a file offset.
+    /// Raw data stored at a file offset, `u64::MAX` when nothing was written.
+    ///
+    /// Messages of versions 1 and 2 do not tell the size: it is `u64::MAX`
+    /// until [`LayoutInfo::complete`] is called.
     Contiguous { data_address: u64, data_size: u64 },
     /// Inline data stored in the object header message body.
     Compact { data: Vec<u8> },
@@ -237,6 +241,9 @@ pub enum LayoutInfo {
         index_type: u8,
         /// Set only for a filtered layout-v4 single-chunk index.
         single_chunk: Option<SingleChunkInfo>,
+        /// Whether chunks that reach over the edge of the dataset are stored
+        /// without going through the filters.
+        partial_chunks_unfiltered: bool,
     },
     /// Virtual dataset layout — assembled from source dataset regions.
     ///
@@ -252,9 +259,26 @@ pub enum LayoutInfo {
     },
 }
 
+impl LayoutInfo {
+    /// Fill in what only the dataspace and the datatype tell: the size of
+    /// contiguous data whose layout message is of version 1 or 2.
+    ///
+    /// # Errors
+    ///
+    /// When the size overflows.
+    pub fn complete(&mut self, dims: &[u64], elem_size: usize) -> Result<(), OxiH5Error> {
+        if let LayoutInfo::Contiguous { data_size, .. } = self {
+            if *data_size == u64::MAX {
+                *data_size = crate::limits::byte_len(dims, elem_size)? as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parse a data layout message body.
 ///
-/// Handles layout versions 1, 3 and 4 for classes 0 (compact), 1 (contiguous)
+/// Handles layout versions 1 to 4 for classes 0 (compact), 1 (contiguous)
 /// and 2 (chunked), plus class 3 (virtual) at version 4.
 ///
 /// Versions 3 and 4 share an identical encoding for the compact and contiguous
@@ -264,6 +288,8 @@ pub enum LayoutInfo {
 ///
 /// All addresses are decoded as 8-byte values, matching the rest of this crate,
 /// which supports `size_of_offsets == 8` only.
+///
+/// Follow it with [`LayoutInfo::complete`].
 pub fn parse_layout(body: &[u8]) -> Result<LayoutInfo, OxiH5Error> {
     if body.len() < 2 {
         return Err(OxiH5Error::Format(format!(
@@ -290,18 +316,6 @@ pub fn parse_layout(body: &[u8]) -> Result<LayoutInfo, OxiH5Error> {
             }
             let data_address = read_u64_le(body, 2)?;
             let data_size = read_u64_le(body, 10)?;
-
-            // An undefined address (`H5_ADDR_UNDEF`) paired with size 0 is the
-            // canonical libhdf5 encoding of an EMPTY contiguous dataset — accept
-            // it and let the reader return an empty buffer.  An undefined address
-            // with a non-zero size means storage was never allocated, which oxih5
-            // cannot materialise, so that stays an error.
-            if data_address == u64::MAX && data_size != 0 {
-                return Err(OxiH5Error::Format(
-                    "layout: data address is undefined (u64::MAX) for a non-empty dataset"
-                        .to_string(),
-                ));
-            }
 
             Ok(LayoutInfo::Contiguous {
                 data_address,
@@ -382,37 +396,57 @@ pub fn parse_layout(body: &[u8]) -> Result<LayoutInfo, OxiH5Error> {
                 chunk_dims,
                 index_type: 0,
                 single_chunk: None,
+                partial_chunks_unfiltered: false,
             })
         }
 
         // -------------------------------------------------------------------
-        // V1 contiguous (older files)
-        // V1 layout: body[0]=1 (version), body[1]=class, body[2..4]=reserved,
-        //            then dimensionality(4), reserved(4*4), then dims, then address, size
-        // For class 1: simpler — try reading address + size at body[8..24]
+        // V1 / V2 (files from before HDF5 1.6.3):
+        //   body[1]  = dimensionality D, the element size being the last one
+        //   body[2]  = class, body[3..8] reserved
+        //   address (u64 LE), absent for compact
+        //   D dimensions (u32 LE each)
+        //   compact only: size (u32 LE) and the data
         // -------------------------------------------------------------------
-        (1, 1) => {
-            if body.len() < 24 {
-                return Err(OxiH5Error::Format(format!(
-                    "layout v1 contiguous body too short: {} bytes",
-                    body.len()
-                )));
+        (1 | 2, dimensionality) => {
+            let class = *body
+                .get(2)
+                .ok_or_else(|| OxiH5Error::Format("layout: body too short".into()))?;
+            let dims_at = if class == 0 { 8 } else { 16 };
+            let dims_end = dims_at + usize::from(dimensionality) * 4;
+            let dims = (dims_at..dims_end)
+                .step_by(4)
+                .map(|at| read_u32_le(body, at).map(u64::from))
+                .collect::<Result<Vec<u64>, _>>()?;
+            match class {
+                0 => {
+                    let size = read_u32_le(body, dims_end)? as usize;
+                    let data = body
+                        .get(dims_end + 4..)
+                        .and_then(|b| b.get(..size))
+                        .ok_or_else(|| {
+                            OxiH5Error::Format(format!("layout v{version}: compact data cut off"))
+                        })?;
+                    Ok(LayoutInfo::Compact {
+                        data: data.to_vec(),
+                    })
+                }
+                1 => Ok(LayoutInfo::Contiguous {
+                    data_address: read_u64_le(body, 8)?,
+                    data_size: u64::MAX,
+                }),
+                2 if !dims.is_empty() && !dims.contains(&0) => Ok(LayoutInfo::Chunked {
+                    data_address: read_u64_le(body, 8)?,
+                    dimensionality,
+                    chunk_dims: dims,
+                    index_type: 0,
+                    single_chunk: None,
+                    partial_chunks_unfiltered: false,
+                }),
+                other => Err(OxiH5Error::Format(format!(
+                    "layout v{version}: class {other} with dimensions {dims:?}"
+                ))),
             }
-            // V1 contiguous: data_address at body[8], data_size at body[16]
-            let data_address = read_u64_le(body, 8)?;
-            let data_size = read_u64_le(body, 16)?;
-            // As in the v3/v4 branch, an undefined address with size 0 is an
-            // empty dataset; only a non-zero size with no address is an error.
-            if data_address == u64::MAX && data_size != 0 {
-                return Err(OxiH5Error::Format(
-                    "layout v1: data address is undefined (u64::MAX) for a non-empty dataset"
-                        .to_string(),
-                ));
-            }
-            Ok(LayoutInfo::Contiguous {
-                data_address,
-                data_size,
-            })
         }
 
         // -------------------------------------------------------------------
@@ -438,9 +472,9 @@ pub fn parse_layout(body: &[u8]) -> Result<LayoutInfo, OxiH5Error> {
         // offset, which is how extensible-array and B-tree-v2 datasets used to
         // fail here with a nonsense address.
         //
-        // Version 5 is not a version libhdf5 ever writes, but oxih5 has a
-        // committed synthetic fixture that uses it with an otherwise v4 body,
-        // so it is accepted here on the same terms.
+        // libhdf5 2.0 writes version 5 with libver='latest'. Its body is that of
+        // version 4; what differs is how wide the sizes of filtered chunks are
+        // in the index, and the index says that itself.
         //
         // HDF5 indexing-type values → oxih5-format internal discriminant:
         //   1 (single chunk)     → 4 (SingleChunk)
@@ -585,6 +619,7 @@ pub fn parse_layout(body: &[u8]) -> Result<LayoutInfo, OxiH5Error> {
                 chunk_dims,
                 index_type,
                 single_chunk,
+                partial_chunks_unfiltered: flags & 0x01 != 0,
             })
         }
 
@@ -831,19 +866,6 @@ pub fn parse_filter_pipeline(body: &[u8]) -> Result<FilterPipeline, OxiH5Error> 
 // Attribute (message type 0x000C)
 // ---------------------------------------------------------------------------
 
-/// On-disk footprint, in bytes, of a single element of an attribute value.
-///
-/// Fixed-size datatypes report their exact width through [`Dtype::size`].
-/// Variable-length datatypes — vlen sequences and variable-length strings —
-/// are stored as a fixed-size global-heap reference
-/// (`length(4) + heap collection address(8) + heap object index(4)`), so their
-/// on-disk footprint is 16 bytes even though [`Dtype::size`] returns `None`.
-const VLEN_ATTR_ELEM_FOOTPRINT: usize = 16;
-
-fn attr_elem_footprint(dtype: &Dtype) -> usize {
-    dtype.size().unwrap_or(VLEN_ATTR_ELEM_FOOTPRINT)
-}
-
 /// Number of value elements described by an attribute dataspace.
 ///
 /// A scalar dataspace holds exactly one element, a null dataspace none, and a
@@ -852,7 +874,7 @@ fn attr_elem_count(dataspace: &Dataspace) -> usize {
     match dataspace {
         Dataspace::Scalar => 1,
         Dataspace::Null => 0,
-        Dataspace::Simple { dims, .. } => dims.iter().product::<u64>() as usize,
+        Dataspace::Simple { dims, .. } => crate::limits::byte_len(dims, 1).unwrap_or(usize::MAX),
     }
 }
 
@@ -873,8 +895,10 @@ fn attr_elem_count(dataspace: &Dataspace) -> usize {
 /// kept, so this never reads past the message body.
 fn attr_payload_len(dtype: &Dtype, dataspace: &Dataspace, remaining: usize) -> usize {
     let n_elems = attr_elem_count(dataspace);
-    let elem = attr_elem_footprint(dtype);
-    match n_elems.checked_mul(elem) {
+    match dtype
+        .stored_size()
+        .and_then(|elem| n_elems.checked_mul(elem))
+    {
         Some(len) if len <= remaining => len,
         _ => remaining,
     }
@@ -937,7 +961,8 @@ fn parse_attribute_v1(body: &[u8]) -> Result<Attribute, OxiH5Error> {
             "attribute v1: datatype truncated".into(),
         ));
     }
-    let dtype = parse_datatype_from_body(&body[pos..pos + dtype_size])?;
+    let mut dtype = parse_datatype_from_body(&body[pos..pos + dtype_size])?;
+    let reduced = StoredNumbers::find(&body[pos..pos + dtype_size])?;
     pos += dtype_padded;
 
     // Dataspace message body (padded to 8-byte boundary)
@@ -955,7 +980,10 @@ fn parse_attribute_v1(body: &[u8]) -> Result<Attribute, OxiH5Error> {
     // declares the *padded* message size), so trim it off instead of folding it
     // into the value.
     let data_len = attr_payload_len(&dtype, &dataspace, body.len() - pos);
-    let data = body[pos..pos + data_len].to_vec();
+    let mut data = body[pos..pos + data_len].to_vec();
+    if let Some(reduced) = reduced {
+        reduced.widen_or_mark(&mut dtype, &mut data);
+    }
 
     Ok(Attribute {
         name,
@@ -1011,7 +1039,8 @@ fn parse_attribute_v2(body: &[u8], version: u8) -> Result<Attribute, OxiH5Error>
             version
         )));
     }
-    let dtype = parse_datatype_from_body(&body[pos..pos + dtype_size])?;
+    let mut dtype = parse_datatype_from_body(&body[pos..pos + dtype_size])?;
+    let reduced = StoredNumbers::find(&body[pos..pos + dtype_size])?;
     pos += dtype_size;
 
     // Dataspace
@@ -1024,8 +1053,12 @@ fn parse_attribute_v2(body: &[u8], version: u8) -> Result<Attribute, OxiH5Error>
     let dataspace = parse_dataspace_rich(&body[pos..pos + dspace_size])?;
     pos += dspace_size;
 
-    // Value data
-    let data = body[pos..].to_vec();
+    // Value data, without the padding a version-1 object header adds.
+    let len = attr_payload_len(&dtype, &dataspace, body.len() - pos);
+    let mut data = body[pos..pos + len].to_vec();
+    if let Some(reduced) = reduced {
+        reduced.widen_or_mark(&mut dtype, &mut data);
+    }
 
     Ok(Attribute {
         name,

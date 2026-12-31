@@ -23,12 +23,14 @@
 //! [`tests::generated_dtype_bodies_match_the_historic_literals`] pins that
 //! equivalence against the byte literals this module replaced.
 
-use std::collections::HashMap;
+use super::image::Buf;
 
 use oxih5_core::{ByteOrder, Dtype, OxiH5Error};
 use oxih5_format::{GlobalHeapWriter, HeapObjectLocation};
 
+use super::dtype::EncodedDtype;
 use super::format::{fill_zero, write_u16_le, write_u32_le, write_u64_le};
+use super::refs::{PlannedRefs, ValueRefs};
 use super::{check_size, narrow, pad8};
 
 // ---------------------------------------------------------------------------
@@ -369,7 +371,7 @@ impl ElemType {
 /// Returns `OxiH5Error::Format` if the element type has no encodable layout, or
 /// if an encoder disagrees with its own size formula.
 pub(super) fn write_nested_datatype_body(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     start: usize,
     elem_type: ElemType,
 ) -> Result<usize, OxiH5Error> {
@@ -415,7 +417,7 @@ const fn byte_order_bit(order: ByteOrder) -> u8 {
 
 /// Write a class-0 (fixed-point) datatype body; returns bytes written.
 fn write_fixed_dtype(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     start: usize,
     size: u8,
     signed: bool,
@@ -443,7 +445,7 @@ fn write_fixed_dtype(
 ///
 /// Returns `OxiH5Error::Format` if `size` is not an IEEE-754 interchange width.
 fn write_float_dtype(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     start: usize,
     size: u8,
     order: ByteOrder,
@@ -538,7 +540,7 @@ impl StrCharset {
 /// `pad` selects the padding convention in bits 0..4 and `charset` the charset
 /// in bits 4..8.
 fn write_string_dtype(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     start: usize,
     len: u32,
     pad: StrPad,
@@ -552,7 +554,7 @@ fn write_string_dtype(
 }
 
 /// Write a class-7 (object reference) datatype body; returns bytes written.
-fn write_ref_dtype(buf: &mut [u8], start: usize) -> usize {
+fn write_ref_dtype(buf: &mut dyn Buf, start: usize) -> usize {
     fill_zero(buf, start, REF_DT_BODY);
     buf[start] = 0x17; // class 7 (reference), version 1
     write_u32_le(buf, start + 4, 8); // one object reference is one 8-byte address
@@ -563,7 +565,7 @@ fn write_ref_dtype(buf: &mut [u8], start: usize) -> usize {
 ///
 /// The outer type declares the size of the on-disk reference; the nested base
 /// type is a single UTF-8 character.
-fn write_vlen_str_dtype(buf: &mut [u8], start: usize) -> usize {
+fn write_vlen_str_dtype(buf: &mut dyn Buf, start: usize) -> usize {
     fill_zero(buf, start, VLEN_DT_BODY);
     buf[start] = 0x19; // class 9 (vlen), version 1
     buf[start + 1] = 0x01; // vlen type 1 (string), null-terminate padding (bits 4..8)
@@ -631,13 +633,13 @@ const REF_INDEX_DT_BODY_BYTES: [u8; REF_INDEX_DT_BODY] = [
 ];
 
 /// Write the vlen-of-object-reference datatype body; returns bytes written.
-fn write_vlen_ref_dtype(buf: &mut [u8], start: usize) -> usize {
+fn write_vlen_ref_dtype(buf: &mut dyn Buf, start: usize) -> usize {
     buf[start..start + VLEN_REF_DT_BODY].copy_from_slice(&VLEN_REF_DT_BODY_BYTES);
     VLEN_REF_DT_BODY
 }
 
 /// Write the `REFERENCE_LIST` compound datatype body; returns bytes written.
-fn write_ref_index_dtype(buf: &mut [u8], start: usize) -> usize {
+fn write_ref_index_dtype(buf: &mut dyn Buf, start: usize) -> usize {
     buf[start..start + REF_INDEX_DT_BODY].copy_from_slice(&REF_INDEX_DT_BODY_BYTES);
     REF_INDEX_DT_BODY
 }
@@ -670,7 +672,7 @@ const BOOL_ENUM_DT_BODY_BYTES: [u8; BOOL_ENUM_DT_BODY] = [
 ];
 
 /// Write the boolean enumeration datatype body; returns bytes written.
-fn write_bool_enum_dtype(buf: &mut [u8], start: usize) -> usize {
+fn write_bool_enum_dtype(buf: &mut dyn Buf, start: usize) -> usize {
     buf[start..start + BOOL_ENUM_DT_BODY].copy_from_slice(&BOOL_ENUM_DT_BODY_BYTES);
     BOOL_ENUM_DT_BODY
 }
@@ -681,7 +683,7 @@ fn write_bool_enum_dtype(buf: &mut [u8], start: usize) -> usize {
 ///
 /// Returns `OxiH5Error::Format` if the element type has no encodable layout.
 pub(super) fn write_datatype_body(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     start: usize,
     elem_type: ElemType,
 ) -> Result<usize, OxiH5Error> {
@@ -816,6 +818,8 @@ pub(crate) enum AttrKind {
     /// A 1-D compound `{ dataset: objref, dimension: u32 }` attribute (netCDF-4
     /// `REFERENCE_LIST`): one `(target object name, index)` pair per element.
     RefIndexList(Vec<(String, u32)>),
+    /// Values of any datatype and shape, already encoded.
+    Values(EncodedAttr),
     /// **Not an attribute.**  A dataset-level custom fill value, carried on the
     /// dataset's attribute list purely as the writer's per-dataset side channel
     /// (the descriptor has no dedicated field).  [`resolve_attrs`] drops it, so
@@ -841,6 +845,19 @@ pub(crate) enum AttrKind {
         /// The dataset's raw little-endian data, to inline in the header.
         data: Vec<u8>,
     },
+}
+
+/// An attribute of any datatype and shape: everything its message holds but the
+/// name, with the file addresses still to fill in.
+pub(crate) struct EncodedAttr {
+    /// The datatype.
+    pub(crate) dtype: EncodedDtype,
+    /// Extent of each dimension; empty for a scalar.
+    pub(crate) shape: Vec<usize>,
+    /// The element bytes, zero where an address goes.
+    pub(crate) data: Vec<u8>,
+    /// The addresses inside `data`, and the heap objects that come with them.
+    pub(crate) refs: ValueRefs,
 }
 
 /// The reserved attribute name under which a [`AttrKind::FillValue`] sentinel is
@@ -959,6 +976,17 @@ pub(super) enum ResolvedAttrKind<'a> {
         /// [`UNDEFINED_ADDR`] and filled by [`fill_obj_refs`].
         addrs: Vec<u64>,
     },
+    /// Values of any datatype and shape; see [`EncodedAttr`].
+    Values {
+        /// Datatype message body.
+        dtype: &'a [u8],
+        /// Extent of each dimension; empty for a scalar.
+        shape: &'a [usize],
+        /// The element bytes, zero where an address goes.
+        data: &'a [u8],
+        /// The addresses inside `data`.
+        refs: PlannedRefs<'a>,
+    },
 }
 
 /// One element of a resolved [`ResolvedAttrKind::VlenObjRefs`] attribute.
@@ -1025,14 +1053,17 @@ impl ResolvedAttrKind<'_> {
             ResolvedAttrKind::NumArray { elem, bytes } => Some(bytes.len() / elem.byte_size()),
             ResolvedAttrKind::VlenObjRefs { elems, .. } => Some(elems.len()),
             ResolvedAttrKind::RefIndexList { pairs, .. } => Some(pairs.len()),
+            // Has its own dataspace, of any rank; the count is not its shape.
+            ResolvedAttrKind::Values { shape, .. } => shape.first().copied(),
         }
     }
 
     /// The one and only per-attribute-kind size table.
     pub(super) fn sizes(&self) -> AttrSizes {
-        let dspace = match self.vector_len() {
-            None => SCALAR_DSPACE_BODY,
-            Some(_) => VECTOR_DSPACE_BODY,
+        let dspace = match (self, self.vector_len()) {
+            (ResolvedAttrKind::Values { shape, .. }, _) => SCALAR_DSPACE_BODY + shape.len() * 16,
+            (_, None) => SCALAR_DSPACE_BODY,
+            (_, Some(_)) => VECTOR_DSPACE_BODY,
         };
         let (dtype, data) = match self {
             ResolvedAttrKind::FixedStr(s) => (STRING_DT_BODY, fixed_str_width(s)),
@@ -1053,6 +1084,7 @@ impl ResolvedAttrKind<'_> {
             ResolvedAttrKind::RefIndexList { pairs, .. } => {
                 (REF_INDEX_DT_BODY, pairs.len() * REF_INDEX_ELEM)
             }
+            ResolvedAttrKind::Values { dtype, data, .. } => (dtype.len(), data.len()),
         };
         AttrSizes {
             dtype,
@@ -1088,7 +1120,7 @@ impl ResolvedAttr<'_> {
     /// Returns `OxiH5Error::Format` if a field overflows its on-disk width, or
     /// if a section writes a different number of bytes than [`Self::body_size`]
     /// accounted for.
-    pub(super) fn write_body(&self, buf: &mut [u8], start: usize) -> Result<usize, OxiH5Error> {
+    pub(super) fn write_body(&self, buf: &mut dyn Buf, start: usize) -> Result<usize, OxiH5Error> {
         // A zero-length attribute name is rejected here — the one seam every
         // attribute's bytes flow through on the way to disk.  libhdf5 treats a
         // decoded name length of 0 as invalid and then cannot iterate ANY of the
@@ -1156,7 +1188,7 @@ impl ResolvedAttr<'_> {
     ///
     /// An array attribute and its scalar counterpart share a datatype: HDF5
     /// puts the element count in the dataspace, never in the type.
-    fn write_dtype_body(&self, buf: &mut [u8], start: usize) -> Result<usize, OxiH5Error> {
+    fn write_dtype_body(&self, buf: &mut dyn Buf, start: usize) -> Result<usize, OxiH5Error> {
         match &self.kind {
             ResolvedAttrKind::FixedStr(s) => Ok(write_string_dtype(
                 buf,
@@ -1198,11 +1230,28 @@ impl ResolvedAttr<'_> {
             }
             ResolvedAttrKind::VlenObjRefs { .. } => Ok(write_vlen_ref_dtype(buf, start)),
             ResolvedAttrKind::RefIndexList { .. } => Ok(write_ref_index_dtype(buf, start)),
+            ResolvedAttrKind::Values { dtype, .. } => {
+                buf[start..start + dtype.len()].copy_from_slice(dtype);
+                Ok(dtype.len())
+            }
         }
     }
 
     /// Write the attribute's inline dataspace message body; returns bytes written.
-    fn write_dspace_body(&self, buf: &mut [u8], start: usize) -> usize {
+    fn write_dspace_body(&self, buf: &mut dyn Buf, start: usize) -> usize {
+        if let ResolvedAttrKind::Values { shape, .. } = &self.kind {
+            let rank = shape.len();
+            let size = SCALAR_DSPACE_BODY + rank * 16;
+            fill_zero(buf, start, size);
+            buf[start] = 0x01; // version = 1
+            buf[start + 1] = rank as u8; // checked when the attribute was declared
+            buf[start + 2] = u8::from(rank > 0); // flags = max dims present
+            for (i, &dim) in shape.iter().enumerate() {
+                write_u64_le(buf, start + 8 + i * 8, dim as u64);
+                write_u64_le(buf, start + 8 + (rank + i) * 8, dim as u64);
+            }
+            return size;
+        }
         match self.kind.vector_len() {
             Some(n) => {
                 fill_zero(buf, start, VECTOR_DSPACE_BODY);
@@ -1234,7 +1283,7 @@ impl ResolvedAttr<'_> {
     /// failure that stops a dangling vlen reference reaching disk when the
     /// build path forgot to call [`register_vlen_objref_heap`] /
     /// [`fill_vlen_objref_locs`].
-    fn write_data(&self, buf: &mut [u8], start: usize) -> Result<usize, OxiH5Error> {
+    fn write_data(&self, buf: &mut dyn Buf, start: usize) -> Result<usize, OxiH5Error> {
         Ok(match &self.kind {
             ResolvedAttrKind::FixedStr(s) => {
                 // The region is pre-zeroed, so an empty string keeps the one
@@ -1326,6 +1375,12 @@ impl ResolvedAttr<'_> {
                     write_u32_le(buf, base + 8, *index);
                 }
                 pairs.len() * REF_INDEX_ELEM
+            }
+            ResolvedAttrKind::Values { data, refs, .. } => {
+                let slot = &mut buf[start..start + data.len()];
+                slot.copy_from_slice(data);
+                refs.apply(slot)?;
+                data.len()
             }
         })
     }
@@ -1425,6 +1480,12 @@ pub(super) fn resolve_attrs(attrs: &[AttrDesc]) -> Vec<ResolvedAttr<'_>> {
                     pairs,
                     addrs: vec![UNDEFINED_ADDR; pairs.len()],
                 },
+                AttrKind::Values(attr) => ResolvedAttrKind::Values {
+                    dtype: &attr.dtype.body,
+                    shape: &attr.shape,
+                    data: &attr.data,
+                    refs: PlannedRefs::new(&attr.refs),
+                },
             };
             Some(ResolvedAttr {
                 name: &attr.name,
@@ -1451,25 +1512,25 @@ pub(super) fn resolve_attrs(attrs: &[AttrDesc]) -> Vec<ResolvedAttr<'_>> {
 /// reference cannot be resolved.
 pub(super) fn fill_obj_refs(
     attrs: &mut [ResolvedAttr<'_>],
-    path_to_addr: &HashMap<String, u64>,
+    address_of: &dyn Fn(&str) -> Option<u64>,
 ) -> Result<(), OxiH5Error> {
     for attr in attrs {
         let attr_name = attr.name;
         match &mut attr.kind {
             ResolvedAttrKind::ObjRefs { names, addrs } => {
                 for (slot, name) in addrs.iter_mut().zip(names.iter()) {
-                    *slot = resolve_ref(attr_name, name, path_to_addr)?;
+                    *slot = resolve_ref(attr_name, name, address_of)?;
                 }
             }
             ResolvedAttrKind::RefIndexList { pairs, addrs } => {
                 for (slot, (name, _)) in addrs.iter_mut().zip(pairs.iter()) {
-                    *slot = resolve_ref(attr_name, name, path_to_addr)?;
+                    *slot = resolve_ref(attr_name, name, address_of)?;
                 }
             }
             ResolvedAttrKind::VlenObjRefs { names, elems } => {
                 for (elem, seq) in elems.iter_mut().zip(names.iter()) {
                     for (slot, name) in elem.addrs.iter_mut().zip(seq.iter()) {
-                        *slot = resolve_ref(attr_name, name, path_to_addr)?;
+                        *slot = resolve_ref(attr_name, name, address_of)?;
                     }
                 }
             }
@@ -1488,12 +1549,12 @@ pub(super) fn fill_obj_refs(
 fn resolve_ref(
     attr_name: &str,
     name: &str,
-    path_to_addr: &HashMap<String, u64>,
+    address_of: &dyn Fn(&str) -> Option<u64>,
 ) -> Result<u64, OxiH5Error> {
     // Targets may be written with or without a leading separator; the map is
     // keyed by path from the root without one.
     let key = name.strip_prefix('/').unwrap_or(name);
-    path_to_addr.get(key).copied().ok_or_else(|| {
+    address_of(key).ok_or_else(|| {
         OxiH5Error::Format(format!(
             "attribute '{attr_name}': object reference target '{name}' names no dataset \
              or group in the file"

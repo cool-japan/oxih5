@@ -26,6 +26,11 @@ fuzz_target!(|data: &[u8]| {
     }
     let addr = u64::from_le_bytes(addr_bytes) % file_data.len() as u64;
 
-    let _ = oxih5_format::fa_index::parse_fixed_array(file_data, addr, ndims);
-    let _ = oxih5_format::fa_index::parse_fixed_array_v4(file_data, addr, ndims, &[4, 4], 64);
+    let geom = oxih5_format::ea_index::EaGeometry {
+        chunk_dims: &[4; 4][..ndims],
+        dataset_dims: &[16; 4][..ndims],
+        max_dims: None,
+        chunk_bytes: 64,
+    };
+    let _ = oxih5_format::fa_index::parse_fixed_array(file_data, addr, &geom);
 });

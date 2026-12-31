@@ -21,28 +21,30 @@
 //! its scratch pad; those are read straight out of the finished child plan, so
 //! not even that back-reference needs a second visit to the buffer.
 
+use super::image::{Buf, Image};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use oxih5_core::OxiH5Error;
+use oxih5_format::edit::LinkTarget as NewLink;
 
+use super::attr_storage;
+use super::dense::DenseAddrs;
 use super::elem::VLEN_REF_SIZE;
 use super::format::{self, SnodEntry, SnodValue};
 use super::oh::{self, OhAddrs};
-use super::payload::Payload;
-use super::plan::{self, DatasetPlan, GroupPlan, LinkStorage, LinkTarget, SymPlan};
-use super::tree::{DatasetDesc, LinkKind};
+use super::payload::{self, Payload};
+use super::plan::{self, Base, DatasetPlan, GroupPlan, LinkStorage, LinkTarget, SymPlan};
+use super::refs::HeapPlacement;
+use super::tree::{DatasetDesc, GroupNode, LinkKind};
 use super::{check_size, chunked, narrow, FileWriter};
-
-/// The HDF5 "undefined address" sentinel, as a compact group's Link Info
-/// message and a soft link's symbol table entry both carry it.
-const UNDEFINED_ADDRESS: u64 = u64::MAX;
 
 // ---------------------------------------------------------------------------
 // Emission helpers
 // ---------------------------------------------------------------------------
 
 /// Copy `src` into `buf` at `addr`; returns bytes written.
-fn copy_into(buf: &mut [u8], addr: usize, src: &[u8]) -> usize {
+fn copy_into(buf: &mut dyn Buf, addr: usize, src: &[u8]) -> usize {
     buf[addr..addr + src.len()].copy_from_slice(src);
     src.len()
 }
@@ -62,6 +64,28 @@ struct GheapLayout<'a> {
     locations: &'a [oxih5_format::HeapObjectLocation],
 }
 
+impl GheapLayout<'_> {
+    /// Address of the collection with a heap object, and its index there.
+    fn find(&self, ordinal: u32) -> Result<(u64, u32), OxiH5Error> {
+        let loc = ordinal
+            .checked_sub(1)
+            .and_then(|z| self.locations.get(z as usize))
+            .ok_or_else(|| {
+                OxiH5Error::Format(format!(
+                    "internal writer error: vlen ordinal {ordinal} has no global-heap location"
+                ))
+            })?;
+        let address = self.collection_addrs.get(loc.collection as usize);
+        let address = address.copied().ok_or_else(|| {
+            OxiH5Error::Format(format!(
+                "internal writer error: global-heap collection {} was never placed",
+                loc.collection
+            ))
+        })?;
+        Ok((address, loc.index))
+    }
+}
+
 /// Write a 16-byte HDF5 on-disk vlen reference at `offset`.
 ///
 /// Matches `H5T__vlen_disk_write` with `size_of_offsets = 8`:
@@ -71,7 +95,7 @@ struct GheapLayout<'a> {
 /// [4..12]  global-heap collection address (u64 LE)
 /// [12..16] global-heap object index (u32 LE)
 /// ```
-fn write_vlen_ref(buf: &mut [u8], offset: usize, seq_len: u32, obj_idx: u32, heap_addr: u64) {
+fn write_vlen_ref(buf: &mut dyn Buf, offset: usize, seq_len: u32, obj_idx: u32, heap_addr: u64) {
     buf[offset..offset + 4].copy_from_slice(&seq_len.to_le_bytes());
     buf[offset + 4..offset + 12].copy_from_slice(&heap_addr.to_le_bytes());
     buf[offset + 12..offset + 16].copy_from_slice(&obj_idx.to_le_bytes());
@@ -91,7 +115,7 @@ fn write_vlen_ref(buf: &mut [u8], offset: usize, seq_len: u32, obj_idx: u32, hea
 /// Returns `OxiH5Error::Format` if an ordinal falls outside the heap layout,
 /// which would mean pass one and pass two disagree about the global heap.
 fn write_vlen_refs(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     base: usize,
     seq_lens: &[u32],
     obj_ordinals: &[u32],
@@ -107,25 +131,8 @@ fn write_vlen_refs(
             wrote += VLEN_REF_SIZE;
             continue;
         }
-        let loc = ordinal
-            .checked_sub(1)
-            .and_then(|z| gheap.locations.get(z as usize))
-            .ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "internal writer error: vlen ordinal {ordinal} has no global-heap location"
-                ))
-            })?;
-        let heap_addr = gheap
-            .collection_addrs
-            .get(loc.collection as usize)
-            .copied()
-            .ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "internal writer error: global-heap collection {} was never placed",
-                    loc.collection
-                ))
-            })?;
-        write_vlen_ref(buf, base + i * VLEN_REF_SIZE, seq_len, loc.index, heap_addr);
+        let (heap_addr, index) = gheap.find(ordinal)?;
+        write_vlen_ref(buf, base + i * VLEN_REF_SIZE, seq_len, index, heap_addr);
         wrote += VLEN_REF_SIZE;
     }
     Ok(wrote)
@@ -153,17 +160,16 @@ fn vlen_seq_lens(ds: &DatasetDesc) -> Result<Vec<u32>, OxiH5Error> {
     let Some(seqs) = &ds.vlen_seqs else {
         return Ok(Vec::new());
     };
-    let base = ds
+    let width = ds
         .dtype
         .as_ref()
-        .and_then(|encoded| encoded.vlen_base)
+        .and_then(|encoded| encoded.vlen_width)
         .ok_or_else(|| {
             OxiH5Error::Format(format!(
                 "internal writer error: dataset '{}' holds vlen sequences but no sequence type",
                 ds.name
             ))
         })?;
-    let width = base.byte_size();
     seqs.iter()
         .map(|bytes| {
             if width == 0 || bytes.len() % width != 0 {
@@ -193,17 +199,23 @@ fn vlen_seq_lens(ds: &DatasetDesc) -> Result<Vec<u32>, OxiH5Error> {
 /// about how many chunks there are, or if a chunk is too long for the 32-bit
 /// length field in its B-tree key.
 fn emit_payload(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     plan: &DatasetPlan<'_>,
     gheap: GheapLayout<'_>,
 ) -> Result<(), OxiH5Error> {
     let ds: &DatasetDesc = plan.desc;
     match &plan.payload {
-        Payload::Raw(bytes) => check_size(
-            "dataset data area",
-            copy_into(buf, plan.data_addr, bytes),
-            ds.data_len(),
-        ),
+        Payload::Raw(bytes) => {
+            let wrote = copy_into(buf, plan.data_addr, bytes);
+            plan.refs
+                .apply(&mut buf[plan.data_addr..plan.data_addr + wrote])?;
+            check_size("dataset data area", wrote, ds.data_len())
+        }
+
+        Payload::Later => Err(OxiH5Error::Format(format!(
+            "internal writer error: the chunks of dataset '{}' were never completed",
+            ds.name
+        ))),
 
         Payload::VlenRefs { .. } => {
             let seq_lens = vlen_seq_lens(ds)?;
@@ -235,9 +247,7 @@ fn emit_payload(
                     offsets: image.offsets.clone(),
                     addr: addr as u64,
                     nbytes: narrow("chunk byte size", image.bytes.len())?,
-                    // Every chunk went through the whole pipeline; no filter
-                    // was skipped, so no bit of the mask is set.
-                    filter_mask: 0,
+                    filter_mask: image.filter_mask,
                 });
             }
 
@@ -267,25 +277,49 @@ fn emit_payload(
 /// Returns `OxiH5Error::Format` if any structure writes a different number of
 /// bytes than pass one reserved for it.
 fn emit_dataset(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     plan: &DatasetPlan<'_>,
     gheap: GheapLayout<'_>,
 ) -> Result<(), OxiH5Error> {
-    let msgs = oh::dataset_oh_msgs(plan.desc, &plan.chunk_dims, &plan.attrs);
+    let header = plan.attr_header.as_ref();
+    let msgs = oh::dataset_oh_msgs(
+        plan.desc,
+        &plan.chunk_dims,
+        attr_storage::header_attrs(header, &plan.attrs),
+    );
+    let mapping = match (plan.desc.virtual_mapping(), plan.vlen_obj_idx.first()) {
+        (Some(_), Some(&ordinal)) => gheap.find(ordinal)?,
+        _ => (0, 0),
+    };
     let addrs = OhAddrs {
         btree: plan.btree_addr as u64,
         heap: 0,
         data: plan.data_addr as u64,
-        fractal_heap: UNDEFINED_ADDRESS,
-        name_index: UNDEFINED_ADDRESS,
+        mapping,
+        links: DenseAddrs::default(),
     };
     check_size(
         "dataset object header",
-        oh::write_oh(buf, plan.oh_addr, &msgs, &addrs, plan.refcount)?,
+        attr_storage::write_header(
+            header,
+            buf,
+            plan.oh_addr,
+            &msgs,
+            &addrs,
+            plan.refcount,
+            &plan.attrs,
+        )?,
         plan.oh_size,
     )?;
 
     emit_payload(buf, plan, gheap)
+}
+
+/// The symbol table of a group that is not in the file yet.
+fn sym_of<'p>(plan: &'p GroupPlan<'_>) -> Result<&'p SymPlan, OxiH5Error> {
+    plan.sym.as_ref().ok_or_else(|| {
+        OxiH5Error::Format("internal writer error: a new group without a symbol table".into())
+    })
 }
 
 /// Resolve a group's sorted links into symbol table entries.
@@ -305,10 +339,10 @@ fn snod_entries(plan: &GroupPlan<'_>) -> Result<Vec<SnodEntry>, OxiH5Error> {
         ))
     };
 
+    let own = sym_of(plan)?;
     let mut entries = Vec::with_capacity(plan.links.len());
     for (position, link) in plan.links.iter().enumerate() {
-        let name_offset = plan
-            .sym
+        let name_offset = own
             .heap
             .name_offsets
             .get(position)
@@ -328,10 +362,11 @@ fn snod_entries(plan: &GroupPlan<'_>) -> Result<Vec<SnodEntry>, OxiH5Error> {
                     .groups
                     .get(index)
                     .ok_or_else(|| missing("group", link.name, index))?;
+                let sym = sym_of(grp)?;
                 SnodValue::Group {
                     oh_addr: grp.oh_addr as u64,
-                    btree_addr: grp.sym.table.root_addr() as u64,
-                    heap_addr: grp.sym.heap_hdr_addr as u64,
+                    btree_addr: sym.table.root_addr() as u64,
+                    heap_addr: sym.heap_hdr_addr as u64,
                 }
             }
             LinkTarget::Link(index) => {
@@ -359,8 +394,7 @@ fn snod_entries(plan: &GroupPlan<'_>) -> Result<Vec<SnodEntry>, OxiH5Error> {
                     LinkKind::Soft { .. } => {
                         // The target path was interned in this group's local
                         // heap beside the names; the entry carries its offset.
-                        let offset = plan
-                            .sym
+                        let offset = own
                             .heap
                             .value_offsets
                             .get(position)
@@ -403,7 +437,7 @@ fn snod_entries(plan: &GroupPlan<'_>) -> Result<Vec<SnodEntry>, OxiH5Error> {
 /// Returns `OxiH5Error::Format` if any structure writes a different number of
 /// bytes than pass one reserved for it.
 fn emit_sym_table(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     what: &str,
     sym: &SymPlan,
     entries: &[SnodEntry],
@@ -441,7 +475,7 @@ fn emit_sym_table(
 /// Returns `OxiH5Error::Format` if any structure writes a different number of
 /// bytes than pass one reserved for it.
 fn emit_group(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     plan: &GroupPlan<'_>,
     gheap: GheapLayout<'_>,
 ) -> Result<(), OxiH5Error> {
@@ -451,26 +485,38 @@ fn emit_group(
         "sub-group"
     };
 
+    if plan.exists {
+        return emit_members(buf, plan, gheap);
+    }
+
+    let sym = sym_of(plan)?;
+    let header = plan.attr_header.as_ref();
+    let header_attrs = attr_storage::header_attrs(header, &plan.attrs);
     let msgs = match &plan.link_storage {
-        Some(storage) => oh::link_group_oh_msgs(storage, &plan.attrs)?,
-        None => oh::group_oh_msgs(&plan.attrs),
+        Some(storage) => oh::link_group_oh_msgs(storage, header_attrs)?,
+        None => oh::group_oh_msgs(header_attrs),
     };
     let addrs = OhAddrs {
-        btree: plan.sym.table.root_addr() as u64,
-        heap: plan.sym.heap_hdr_addr as u64,
+        btree: sym.table.root_addr() as u64,
+        heap: sym.heap_hdr_addr as u64,
         data: 0,
-        fractal_heap: plan
+        mapping: (0, 0),
+        links: plan
             .link_storage
             .as_ref()
-            .map_or(UNDEFINED_ADDRESS, LinkStorage::fractal_heap_addr),
-        name_index: plan
-            .link_storage
-            .as_ref()
-            .map_or(UNDEFINED_ADDRESS, LinkStorage::name_index_addr),
+            .map_or_else(DenseAddrs::default, LinkStorage::addrs),
     };
     check_size(
         &format!("{what} object header"),
-        oh::write_oh(buf, plan.oh_addr, &msgs, &addrs, plan.refcount)?,
+        attr_storage::write_header(
+            header,
+            buf,
+            plan.oh_addr,
+            &msgs,
+            &addrs,
+            plan.refcount,
+            &plan.attrs,
+        )?,
         plan.oh_size,
     )?;
 
@@ -483,9 +529,17 @@ fn emit_group(
     } else {
         snod_entries(plan)?
     };
-    emit_sym_table(buf, what, &plan.sym, &entries)?;
+    emit_sym_table(buf, what, sym, &entries)?;
     emit_dense_links(buf, what, plan)?;
+    emit_members(buf, plan, gheap)
+}
 
+/// Emit the datasets of a group, then its sub-groups.
+fn emit_members(
+    buf: &mut dyn Buf,
+    plan: &GroupPlan<'_>,
+    gheap: GheapLayout<'_>,
+) -> Result<(), OxiH5Error> {
     for ds in &plan.datasets {
         emit_dataset(buf, ds, gheap)?;
     }
@@ -495,7 +549,7 @@ fn emit_group(
     Ok(())
 }
 
-/// Emit a dense group's fractal heap and link name index.
+/// Emit a dense group's fractal heap and link indexes.
 ///
 /// The heap's objects are the very link messages the compact form would have
 /// put in the object header, encoded now that every address is final.
@@ -504,7 +558,7 @@ fn emit_group(
 ///
 /// Returns `OxiH5Error::Format` if a link cannot be encoded or if either
 /// structure writes a different number of bytes than pass one reserved.
-fn emit_dense_links(buf: &mut [u8], what: &str, plan: &GroupPlan<'_>) -> Result<(), OxiH5Error> {
+fn emit_dense_links(buf: &mut dyn Buf, what: &str, plan: &GroupPlan<'_>) -> Result<(), OxiH5Error> {
     let Some(dense) = plan
         .link_storage
         .as_ref()
@@ -521,20 +575,41 @@ fn emit_dense_links(buf: &mut [u8], what: &str, plan: &GroupPlan<'_>) -> Result<
     for link in &storage.links {
         objects.push(link.msg.to_bytes()?);
     }
-    check_size(
-        &format!("{what} link fractal heap"),
-        dense.heap.write(buf, &objects)?,
-        dense.heap.bytes(),
-    )?;
-    check_size(
-        &format!("{what} link name index"),
-        dense.index.write(buf)?,
-        dense.index.bytes(),
-    )
+    dense.write(buf, &format!("{what} dense links"), &objects)
+}
+
+/// Complete and compress the chunks that hold addresses, and place them at
+/// `current`.
+fn complete_chunks(
+    plan: &mut GroupPlan<'_>,
+    gheap: GheapLayout<'_>,
+    current: &mut usize,
+) -> Result<(), OxiH5Error> {
+    for ds in &mut plan.datasets {
+        if !matches!(ds.payload, Payload::Later) {
+            continue;
+        }
+        let desc = ds.desc;
+        let raw = if desc.vlen_strings.is_some() || desc.vlen_seqs.is_some() {
+            let mut raw = vec![0; desc.data_len()];
+            write_vlen_refs(&mut raw, 0, &vlen_seq_lens(desc)?, &ds.vlen_obj_idx, gheap)?;
+            raw
+        } else {
+            let mut raw = desc.raw.clone();
+            ds.refs.apply(&mut raw)?;
+            raw
+        };
+        ds.payload = payload::complete(desc, &ds.chunk_shape, Cow::Owned(raw))?;
+        ds.chunk_addrs = payload::reserve(&ds.payload, current);
+    }
+    for grp in &mut plan.groups {
+        complete_chunks(grp, gheap, current)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Entry point
+// Entry points
 // ---------------------------------------------------------------------------
 
 /// Serialize `writer` into a complete HDF5 file image.
@@ -545,9 +620,125 @@ fn emit_dense_links(buf: &mut [u8], what: &str, plan: &GroupPlan<'_>) -> Result<
 /// object reference names nothing in the file, or if any structure writes a
 /// different number of bytes than was reserved for it — see [`check_size`].
 pub(super) fn build_bytes(writer: &FileWriter) -> Result<Vec<u8>, OxiH5Error> {
+    let base = Base::default();
+    let (mut image, root_plan, _) = lay_out(writer.root_node(), &base, 0, format::ROOT_OH_ADDR)?;
+    // The root group's symbol table is mirrored into the superblock's root
+    // entry; every other group's lives only in its parent's scratch pad.
+    let sym = sym_of(&root_plan)?;
+    let eof = image.end();
+    let prefix = format::write_signature(&mut image)
+        + format::write_superblock(
+            &mut image,
+            sym.table.root_addr(),
+            sym.heap_hdr_addr,
+            eof as u64,
+        );
+    check_size("file prefix", prefix, format::ROOT_OH_ADDR)?;
+    Ok(image.into_bytes())
+}
+
+/// What `writer` adds to the file `base`, if new bytes begin at `start`.
+///
+/// # Errors
+///
+/// As [`build_bytes`].
+pub(crate) fn additions(
+    writer: &FileWriter,
+    base: &Base<'_>,
+    start: u64,
+) -> Result<Additions, OxiH5Error> {
+    let first = usize::try_from(start).map_err(|_| OxiH5Error::DataTruncated)?;
+    let (image, plan, counts) = lay_out(writer.root_node(), base, first, first)?;
+    let mut groups = Vec::new();
+    collect_members(&plan, &mut groups)?;
+    // The counts of new objects are in their headers.
+    let references = counts.into_iter().filter(|(at, _)| *at < start).collect();
+    Ok(Additions {
+        bytes: image.into_bytes(),
+        groups,
+        references,
+    })
+}
+
+/// New parts of an existing file.
+pub(crate) struct Additions {
+    /// New blocks, to go where the caller said.
+    pub(crate) bytes: Vec<u8>,
+    /// What existing groups get.
+    pub(crate) groups: Vec<NewMembers>,
+    /// New hard links to existing objects, by header address.
+    pub(crate) references: Vec<(u64, u32)>,
+}
+
+/// What an existing group gets.
+pub(crate) struct NewMembers {
+    /// Address of its object header.
+    pub(crate) address: u64,
+    /// Links, in creation order.
+    pub(crate) links: Vec<(String, NewLink)>,
+    /// Names and attribute messages.
+    pub(crate) attributes: Vec<(String, Vec<u8>)>,
+}
+
+fn collect_members(plan: &GroupPlan<'_>, out: &mut Vec<NewMembers>) -> Result<(), OxiH5Error> {
+    if !plan.exists {
+        return Ok(());
+    }
+    let missing = |name: &str| {
+        OxiH5Error::Format(format!(
+            "internal writer error: link '{name}' leads nowhere"
+        ))
+    };
+    let mut links = Vec::with_capacity(plan.links.len());
+    for link in &plan.links {
+        let target = match link.target {
+            LinkTarget::Dataset(i) => plan
+                .datasets
+                .get(i)
+                .map(|d| NewLink::Hard(d.oh_addr as u64)),
+            LinkTarget::Group(i) => match plan.groups.get(i) {
+                Some(group) if group.exists => continue,
+                group => group.map(|g| NewLink::Hard(g.oh_addr as u64)),
+            },
+            LinkTarget::Link(i) => match plan.node.links.get(i).map(|l| &l.kind) {
+                Some(LinkKind::Soft { path }) => Some(NewLink::Soft(path.clone())),
+                Some(LinkKind::External { file, path }) => Some(NewLink::External {
+                    file: file.clone(),
+                    path: path.clone(),
+                }),
+                _ => plan.link_addrs.get(i).copied().flatten().map(NewLink::Hard),
+            },
+        };
+        let target = target.ok_or_else(|| missing(link.name))?;
+        links.push((link.name.to_string(), target));
+    }
+    let mut attributes = Vec::with_capacity(plan.attrs.len());
+    for attr in &plan.attrs {
+        let mut bytes = vec![0; attr.body_size()];
+        check_size("attribute", attr.write_body(&mut bytes, 0)?, bytes.len())?;
+        attributes.push((attr.name.to_string(), bytes));
+    }
+    out.push(NewMembers {
+        address: plan.oh_addr as u64,
+        links,
+        attributes,
+    });
+    plan.groups.iter().try_for_each(|g| collect_members(g, out))
+}
+
+/// Lay out and write everything below `root` from the address `first` on, in an
+/// image that begins at `start`.
+///
+/// Also returns the plan, and how many hard aliases lead to each object.
+fn lay_out<'a>(
+    root: &'a GroupNode,
+    base: &'a Base<'a>,
+    start: usize,
+    first: usize,
+) -> Result<(Image, GroupPlan<'a>, HashMap<u64, u32>), OxiH5Error> {
     // -- Pass one: lay the file out, root group included. --------------------
-    let mut current = format::ROOT_OH_ADDR;
-    let mut root_plan = plan::plan_group(writer.root_node(), &mut current)?;
+    let mut current = first;
+    let mut root_plan = plan::plan_group(root, "", base, &mut current)?;
 
     // -- Now that object-header addresses exist, fill in object references. ---
     // This runs BEFORE the global-heap block on purpose: a vlen-object-reference
@@ -555,13 +746,17 @@ pub(super) fn build_bytes(writer: &FileWriter) -> Result<Vec<u8>, OxiH5Error> {
     // be settled before `register_vlen_objref_attrs` serializes them.
     let mut path_to_addr: HashMap<String, u64> = HashMap::new();
     root_plan.collect_addresses("", &mut path_to_addr);
-    root_plan.fill_obj_refs(&path_to_addr)?;
+    let address_of = |path: &str| {
+        let known = path_to_addr.get(path).copied();
+        known.or_else(|| base.find(path).map(|object| object.address))
+    };
+    root_plan.fill_obj_refs(&address_of)?;
 
     // -- Links: resolve hard aliases, then tally and apply reference counts. --
     // Aliases are resolved against the same path map, and the tally is what
     // makes each object header declare how many hard links actually reach it.
     let mut alias_counts: HashMap<u64, u32> = HashMap::new();
-    root_plan.resolve_link_targets(&path_to_addr, &mut alias_counts)?;
+    root_plan.resolve_link_targets(&address_of, &mut alias_counts)?;
     root_plan.apply_refcounts(&alias_counts);
     // Now that every object header address and every alias is settled, the
     // new-style link messages can be given their target addresses.  This cannot
@@ -579,18 +774,28 @@ pub(super) fn build_bytes(writer: &FileWriter) -> Result<Vec<u8>, OxiH5Error> {
     // resolved target addresses as one heap object per sequence, in the same
     // shared collection set.
     root_plan.register_vlen_objref_attrs(&mut gcol);
-    let (gcol_collections, gcol_locations) = if gcol.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        gcol.build_collections()
-    };
-    let mut collection_addrs: Vec<u64> = Vec::with_capacity(gcol_collections.len());
-    let mut gcol_cursor = current;
-    for collection in &gcol_collections {
-        collection_addrs.push(gcol_cursor as u64);
-        gcol_cursor += collection.len();
+    // Then the heap objects of values: the elements of sequences and strings at
+    // any depth, and the selections of region references.
+    let ref_targets = root_plan.ref_targets(base);
+    root_plan.register_value_refs(&ref_targets, &mut gcol)?;
+
+    // A heap object can hold the heap ID of another one, so the collections are
+    // laid out before their contents are complete.
+    let (gcol_sizes, gcol_locations) = gcol.layout();
+    let mut collection_addrs: Vec<u64> = Vec::with_capacity(gcol_sizes.len());
+    for size in &gcol_sizes {
+        collection_addrs.push(current as u64);
+        current += size;
     }
-    let eof_addr = gcol_cursor;
+    root_plan.place_value_refs(
+        &ref_targets,
+        &mut gcol,
+        HeapPlacement {
+            collection_addrs: &collection_addrs,
+            locations: &gcol_locations,
+        },
+    )?;
+    let (gcol_collections, _) = gcol.build_collections();
     // Resolve each vlen-objref sequence's heap ordinal into a concrete
     // (collection address, local index) now that the collections are laid out.
     root_plan.fill_vlen_objref_locs(&collection_addrs, &gcol_locations);
@@ -599,32 +804,28 @@ pub(super) fn build_bytes(writer: &FileWriter) -> Result<Vec<u8>, OxiH5Error> {
         locations: &gcol_locations,
     };
 
+    // -- Chunks with addresses in them, which are complete only now. ----------
+    complete_chunks(&mut root_plan, gheap, &mut current)?;
+
     // -- Pass two: emit. -----------------------------------------------------
-    let mut buf = vec![0u8; eof_addr];
-
-    // The root group's symbol table is mirrored into the superblock's root
-    // entry; every other group's lives only in its parent's scratch pad.
-    let prefix = format::write_signature(&mut buf)
-        + format::write_superblock(
-            &mut buf,
-            root_plan.sym.table.root_addr(),
-            root_plan.sym.heap_hdr_addr,
-            eof_addr as u64,
-        );
-    check_size("file prefix", prefix, format::ROOT_OH_ADDR)?;
-
+    let mut buf = Image::new(start, current);
     emit_group(&mut buf, &root_plan, gheap)?;
 
-    for (collection, &addr) in gcol_collections.iter().zip(&collection_addrs) {
-        check_size(
-            "global heap collection",
-            copy_into(&mut buf, addr as usize, collection),
-            collection.len(),
-        )?;
+    check_size(
+        "global heap",
+        gcol_collections.len(),
+        collection_addrs.len(),
+    )?;
+    for ((collection, &addr), &size) in gcol_collections
+        .iter()
+        .zip(&collection_addrs)
+        .zip(&gcol_sizes)
+    {
+        check_size("global heap collection", collection.len(), size)?;
+        copy_into(&mut buf, addr as usize, collection);
     }
 
-    check_size("file image", eof_addr, buf.len())?;
-    Ok(buf)
+    Ok((buf, root_plan, alias_counts))
 }
 
 #[cfg(test)]
@@ -1001,7 +1202,8 @@ mod tests {
         let tmp = std::env::temp_dir().join("oxih5_test_w1c_root_attrs.h5");
         let mut w = FileWriter::new();
         w.write_dataset_f64("data", &[1.0], &[1]).expect("data");
-        w.write_root_str_attr("Conventions", "CF-1.8");
+        w.write_root_str_attr("Conventions", "CF-1.8")
+            .expect("root attribute");
         w.write_i64_attr("/", "total_records", 9_000_000_000)
             .expect("total_records");
         w.write_f64_attr("/", "resolution", 0.125)
@@ -1045,7 +1247,7 @@ mod tests {
     fn w1c_root_str_attr_is_a_root_group_attr() {
         let mut a = FileWriter::new();
         a.write_dataset_u8("d", &[1u8], &[1]).expect("d");
-        a.write_root_str_attr("k", "v");
+        a.write_root_str_attr("k", "v").expect("root attribute");
 
         let mut b = FileWriter::new();
         b.write_dataset_u8("d", &[1u8], &[1]).expect("d");

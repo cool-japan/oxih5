@@ -41,16 +41,24 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attributes;
+mod bitstream;
 pub mod btree;
 pub mod btree_v1_chunk;
 pub mod btree_v2;
+pub mod btree_v2_walk;
+pub mod checksum;
 pub mod chunked;
 pub mod chunked_hyperslab;
 pub mod context;
 pub mod datatype;
 pub mod ea_index;
+pub mod edit;
+pub mod external_files;
 pub mod fa_index;
+pub mod filter_encode;
 pub mod filters;
+mod float_layout;
 pub mod fractal_heap;
 pub mod global_heap;
 pub mod global_heap_writer;
@@ -58,10 +66,17 @@ pub mod group;
 pub mod header;
 pub mod heap;
 pub mod hyperslab;
+pub mod limits;
 pub mod link_msg;
 pub mod message;
+pub mod nbit;
+pub mod numbers;
+pub mod scaleoffset;
+pub mod shared;
 pub mod snod;
 pub mod superblock;
+#[cfg(feature = "szip")]
+pub mod szip;
 pub mod values;
 pub mod vds;
 

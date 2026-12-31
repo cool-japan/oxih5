@@ -973,7 +973,9 @@ fn test_write_h5py_root_group_attributes() {
     let path = tmp_path("h5py_root_attrs");
     let mut writer = FileWriter::new();
     writer.write_dataset_f64("data", &[1.0, 2.0], &[2]).unwrap();
-    writer.write_root_str_attr("Conventions", "CF-1.8");
+    writer
+        .write_root_str_attr("Conventions", "CF-1.8")
+        .expect("root attribute");
     writer
         .write_i64_attr("/", "total_records", 9_000_000_000)
         .unwrap();

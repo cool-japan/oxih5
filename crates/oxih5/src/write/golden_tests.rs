@@ -199,7 +199,8 @@ fn root_items_are_not_capped_at_a_single_snod() {
 fn root_str_attr_roundtrip() {
     let tmp = std::env::temp_dir().join("oxih5_test_root_str_attr.h5");
     let mut w = FileWriter::new();
-    w.write_root_str_attr("_nc3_strict", "");
+    w.write_root_str_attr("_nc3_strict", "")
+        .expect("root attribute");
     w.write_dataset_f64("data", &[1.0, 2.0], &[2]).unwrap();
     w.build(&tmp).unwrap();
 
@@ -217,7 +218,8 @@ fn root_str_attr_roundtrip() {
 fn root_str_attr_does_not_break_dataset_reads() {
     let tmp = std::env::temp_dir().join("oxih5_test_root_attr_ds.h5");
     let mut w = FileWriter::new();
-    w.write_root_str_attr("convention", "CF-1.8");
+    w.write_root_str_attr("convention", "CF-1.8")
+        .expect("root attribute");
     w.write_dataset_f32("pressure", &[101.3f32, 99.8], &[2])
         .unwrap();
     w.write_string_attr("pressure", "units", "hPa").unwrap();
@@ -551,8 +553,10 @@ fn w1x_fixture_bytes() -> Vec<u8> {
     let mut w = FileWriter::new();
 
     // Root group attributes: strings, non-strings, and an array.
-    w.write_root_str_attr("Conventions", "CF-1.8");
-    w.write_root_str_attr("_nc3_strict", "");
+    w.write_root_str_attr("Conventions", "CF-1.8")
+        .expect("root attribute");
+    w.write_root_str_attr("_nc3_strict", "")
+        .expect("root attribute");
     w.write_i64_attr("/", "total_records", 9_000_000_000)
         .expect("total_records");
     w.write_f64_attr("/", "resolution", 0.125)
@@ -940,8 +944,10 @@ fn w1x_message_sizes_are_8_byte_aligned() {
     let dt_f64 = Dtype::Float { size: 8, order: le };
 
     let mut w = FileWriter::new();
-    w.write_root_str_attr("title", "hello"); // 5 bytes — odd
-    w.write_root_str_attr("aligned", "12345678"); // 8 bytes — already aligned
+    w.write_root_str_attr("title", "hello")
+        .expect("root attribute"); // 5 bytes — odd
+    w.write_root_str_attr("aligned", "12345678")
+        .expect("root attribute"); // 8 bytes — already aligned
 
     w.write_dataset_f32("alpha", &[1.0f32, 2.0, 3.0], &[3])
         .expect("alpha");
@@ -1014,7 +1020,7 @@ fn w1x_size_contract_holds_for_every_structure() {
     let _ = w1x_fixture_bytes();
 
     let mut w = FileWriter::new();
-    w.write_root_str_attr("a", "");
+    w.write_root_str_attr("a", "").expect("root attribute");
     // Scalar-ish, 1-D, and 3-D shapes.
     w.write_dataset_u8("d0", &[1u8], &[1]).expect("d0");
     w.write_dataset_f32("d1", &[0.0f32; 24], &[2, 3, 4])

@@ -1,238 +1,39 @@
-use crate::superblock::{read_u16_le, read_u32_le, read_u64_le};
+//! Version-2 B-tree indexes of links and chunks.
+//!
+//! [`crate::btree_v2_walk`] reads the tree; this module gives its records their
+//! meaning.
+
+use crate::btree_v2_walk::read_records;
 use oxih5_core::OxiH5Error;
 
-/// Sentinel address in HDF5 files (all-bits-1 means "undefined").
-const UNDEF: u64 = u64::MAX;
-
-/// Maximum B-tree depth before we abort to prevent infinite recursion.
-const MAX_DEPTH: u16 = 64;
-
-// ---------------------------------------------------------------------------
-// Name-index (type 5) public entry point
-// ---------------------------------------------------------------------------
-
-/// Parse a B-tree v2 group name index (type 5), returning all raw heap IDs.
+/// Parse a group's link name index (type 5), returning the raw heap IDs of all
+/// links, or with a `hash` of those whose names have it.
 ///
-/// Each leaf record in the tree has: 4-byte name_hash (Jenkins lookup3) +
-/// `heap_id_len` bytes of heap ID.  Only the heap IDs are returned (the hash
-/// is ignored — we want full enumeration, not lookup).
-///
-/// Returns `Vec` of heap ID byte vectors (one per link in the group).
+/// Each record is a 4-byte name hash ([`crate::checksum::link_name_hash`]) and
+/// `heap_id_len` bytes of heap ID.
 pub fn parse_name_index(
     file_data: &[u8],
     header_address: u64,
     heap_id_len: u8,
+    hash: Option<u32>,
 ) -> Result<Vec<Vec<u8>>, OxiH5Error> {
-    let base = header_address as usize;
-
-    // B-tree v2 header ("BTHD") — identical layout to the chunk-index case.
-    let hdr_end = base
-        .checked_add(38)
-        .ok_or_else(|| OxiH5Error::Format("BTHD (name index): header address overflow".into()))?;
-    if hdr_end > file_data.len() {
+    let tree = read_records(file_data, header_address)?;
+    let expected = 4 + usize::from(heap_id_len);
+    if tree.kind != 5 || tree.record_size != expected {
         return Err(OxiH5Error::Format(format!(
-            "BTHD (name index): header at {:#x} exceeds file length {}",
-            base,
-            file_data.len()
+            "link name index: records of type {} and {} bytes, expected type 5 and {expected} bytes",
+            tree.kind, tree.record_size
         )));
     }
-
-    let sig = &file_data[base..base + 4];
-    if sig != b"BTHD" {
-        return Err(OxiH5Error::Format(format!(
-            "BTHD (name index): bad signature {sig:?} at {base:#x}"
-        )));
-    }
-
-    let version = file_data[base + 4];
-    if version != 0 {
-        return Err(OxiH5Error::Format(format!(
-            "BTHD (name index): unsupported version {version}"
-        )));
-    }
-
-    let btree_type = file_data[base + 5];
-    if btree_type != 5 {
-        return Err(OxiH5Error::NotImplemented(format!(
-            "BTHD (name index): expected type 5, got {btree_type}"
-        )));
-    }
-
-    let _node_size = read_u32_le(file_data, base + 6)?;
-    let record_size = read_u16_le(file_data, base + 10)?;
-    let tree_depth = read_u16_le(file_data, base + 12)?;
-
-    // Validate: record_size must equal 4 (name_hash) + heap_id_len.
-    let expected_record_size = 4u16.saturating_add(heap_id_len as u16);
-    if record_size != expected_record_size {
-        return Err(OxiH5Error::Format(format!(
-            "BTHD (name index): record_size {record_size} != 4 + heap_id_len {heap_id_len} = {expected_record_size}"
-        )));
-    }
-
-    if tree_depth > MAX_DEPTH {
-        return Err(OxiH5Error::Format(format!(
-            "BTHD (name index): tree depth {tree_depth} exceeds maximum {MAX_DEPTH}"
-        )));
-    }
-
-    let root_addr = read_u64_le(file_data, base + 16)?;
-    let root_nrecords = read_u16_le(file_data, base + 24)?;
-
-    if root_addr == UNDEF {
-        // Empty tree — no links.
-        return Ok(Vec::new());
-    }
-
-    let mut heap_ids = Vec::new();
-    parse_name_index_node(
-        file_data,
-        root_addr,
-        tree_depth,
-        root_nrecords,
-        record_size,
-        heap_id_len,
-        &mut heap_ids,
-        0,
-    )?;
-
-    Ok(heap_ids)
+    Ok(tree
+        .records
+        .iter()
+        .filter(|r| hash.map_or(true, |h| r.starts_with(&h.to_le_bytes())))
+        .map(|r| r[4..].to_vec())
+        .collect())
 }
 
-/// Recursive traversal of a B-tree v2 name-index node.
-///
-/// Leaf nodes (BTLF, depth=0): skip 4-byte hash, collect `heap_id_len` bytes.
-/// Internal nodes (BTIN, depth>0): recurse into children.
-#[allow(clippy::too_many_arguments)]
-fn parse_name_index_node(
-    file_data: &[u8],
-    node_addr: u64,
-    depth: u16,
-    num_records: u16,
-    record_size: u16,
-    heap_id_len: u8,
-    heap_ids: &mut Vec<Vec<u8>>,
-    recursion: u16,
-) -> Result<(), OxiH5Error> {
-    if recursion > MAX_DEPTH {
-        return Err(OxiH5Error::Format(
-            "BTreeV2 name index: recursion limit reached".into(),
-        ));
-    }
-    if node_addr == UNDEF {
-        return Ok(());
-    }
-
-    let base = node_addr as usize;
-
-    // Both BTIN and BTLF start with: signature(4) + version(1) + type(1) = 6 bytes.
-    let sig_end = base
-        .checked_add(6)
-        .ok_or_else(|| OxiH5Error::Format("BTreeV2 name-index node: address overflow".into()))?;
-    if sig_end > file_data.len() {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 name-index node at {:#x}: truncated",
-            base
-        )));
-    }
-
-    let expected_sig: &[u8] = if depth == 0 { b"BTLF" } else { b"BTIN" };
-    let sig = &file_data[base..base + 4];
-    if sig != expected_sig {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 name-index node at {base:#x} depth={depth}: expected {expected_sig:?}, got {sig:?}"
-        )));
-    }
-
-    let node_version = file_data[base + 4];
-    if node_version != 0 {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 name-index node: unsupported version {node_version}"
-        )));
-    }
-
-    // Records start at offset 6 in the node.
-    let records_start = base + 6;
-    let record_count = num_records as usize;
-    let rs = record_size as usize;
-    let hil = heap_id_len as usize;
-
-    if depth == 0 {
-        // ---------- Leaf node (BTLF) ----------
-        let records_end = records_start
-            .checked_add(record_count * rs)
-            .ok_or_else(|| OxiH5Error::Format("BTLF (name index): record range overflow".into()))?;
-        if records_end > file_data.len() {
-            return Err(OxiH5Error::Format(format!(
-                "BTLF (name index) at {base:#x}: record data truncated (need {records_end}, have {})",
-                file_data.len()
-            )));
-        }
-
-        for i in 0..record_count {
-            let r_off = records_start + i * rs;
-            // Skip 4 bytes of name hash, take heap_id_len bytes.
-            let id_off = r_off + 4;
-            let id_end = id_off + hil;
-            let id_bytes = file_data.get(id_off..id_end).ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "BTLF (name index) at {base:#x}: record {i} heap_id out of bounds"
-                ))
-            })?;
-            heap_ids.push(id_bytes.to_vec());
-        }
-    } else {
-        // ---------- Internal node (BTIN) ----------
-        let child_count = record_count + 1;
-        // Each child pointer: address(8) + num_records_in_child(2) — same as chunk tree.
-        let child_ptr_size = 8 + 2;
-
-        let records_end = records_start
-            .checked_add(record_count * rs)
-            .ok_or_else(|| OxiH5Error::Format("BTIN (name index): record range overflow".into()))?;
-        let children_end = records_end
-            .checked_add(child_count * child_ptr_size)
-            .ok_or_else(|| {
-                OxiH5Error::Format("BTIN (name index): children range overflow".into())
-            })?;
-
-        if children_end > file_data.len() {
-            return Err(OxiH5Error::Format(format!(
-                "BTIN (name index) at {base:#x}: node data truncated (need {children_end}, have {})",
-                file_data.len()
-            )));
-        }
-
-        for c in 0..child_count {
-            let ptr_off = records_end + c * child_ptr_size;
-            let child_addr = read_u64_le(file_data, ptr_off)?;
-            let child_nrecords = read_u16_le(file_data, ptr_off + 8)?;
-
-            if child_addr == UNDEF {
-                continue;
-            }
-
-            parse_name_index_node(
-                file_data,
-                child_addr,
-                depth - 1,
-                child_nrecords,
-                record_size,
-                heap_id_len,
-                heap_ids,
-                recursion + 1,
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Chunk index (types 10/11) — original implementation
-// ---------------------------------------------------------------------------
-
-/// A located chunk in a chunked dataset, returned from B-tree v2 traversal.
+/// A located chunk in a chunked dataset.
 #[derive(Debug, Clone)]
 pub struct ChunkRecord {
     /// Byte offset of this chunk's data within the file.
@@ -253,98 +54,25 @@ pub struct BTreeV2 {
 impl BTreeV2 {
     /// Parse a B-tree v2 chunk index rooted at `header_address`.
     ///
-    /// `ndims` is the number of dataset dimensions (used to size the offset array).
+    /// `ndims` is the number of dataset dimensions.
     pub fn parse(
         file_data: &[u8],
         header_address: u64,
         ndims: usize,
         geom: &ChunkGeometry<'_>,
     ) -> Result<Self, OxiH5Error> {
-        let base = header_address as usize;
-
-        // --- B-tree v2 header ("BTHD") ---
-        // Offset  Size  Field
-        //  0       4     Signature "BTHD"
-        //  4       1     Version
-        //  5       1     Type (chunk record format selector)
-        //  6       4     Node size (bytes in a node, including signature)
-        // 10       2     Record size (bytes per record)
-        // 12       2     Tree depth
-        // 14       1     Split percent
-        // 15       1     Merge percent
-        // 16       8     Root node address
-        // 24       2     Num records in root node
-        // 26       8     Total records in tree (all levels)
-        // 34       4     Checksum
-        // Total: 38 bytes
-
-        let hdr_end = base
-            .checked_add(38)
-            .ok_or_else(|| OxiH5Error::Format("BTHD: header address overflow".into()))?;
-        if hdr_end > file_data.len() {
+        let tree = read_records(file_data, header_address)?;
+        if tree.kind != 10 && tree.kind != 11 {
             return Err(OxiH5Error::Format(format!(
-                "BTHD: header at {:#x} exceeds file length {}",
-                base,
-                file_data.len()
+                "chunk index: B-tree of type {} (expected 10 or 11)",
+                tree.kind
             )));
         }
-
-        let sig = &file_data[base..base + 4];
-        if sig != b"BTHD" {
-            return Err(OxiH5Error::Format(format!(
-                "BTHD: bad signature {sig:?} at {base:#x}"
-            )));
-        }
-
-        let version = file_data[base + 4];
-        if version != 0 {
-            return Err(OxiH5Error::Format(format!(
-                "BTHD: unsupported version {version}"
-            )));
-        }
-
-        let btree_type = file_data[base + 5];
-        // We support type 10 (non-filtered) and type 11 (filtered) chunk records.
-        if btree_type != 10 && btree_type != 11 {
-            return Err(OxiH5Error::NotImplemented(format!(
-                "BTHD: unsupported record type {btree_type} (expected 10 or 11)"
-            )));
-        }
-
-        let _node_size = read_u32_le(file_data, base + 6)?;
-        let record_size = read_u16_le(file_data, base + 10)?;
-        let tree_depth = read_u16_le(file_data, base + 12)?;
-
-        if tree_depth > MAX_DEPTH {
-            return Err(OxiH5Error::Format(format!(
-                "BTHD: tree depth {tree_depth} exceeds maximum {MAX_DEPTH}"
-            )));
-        }
-
-        let root_addr = read_u64_le(file_data, base + 16)?;
-        let root_nrecords = read_u16_le(file_data, base + 24)?;
-
-        if root_addr == UNDEF {
-            // Empty tree — no chunks.
-            return Ok(Self {
-                records: Vec::new(),
-            });
-        }
-
-        let mut records = Vec::new();
-        parse_node(
-            file_data,
-            root_addr,
-            tree_depth,
-            root_nrecords,
-            record_size,
-            btree_type,
-            ndims,
-            geom,
-            &mut records,
-            0,
-        )?;
-
+        let records = tree
+            .records
+            .iter()
+            .map(|r| parse_chunk_record(r, tree.kind, ndims, geom))
+            .collect::<Result<_, _>>()?;
         Ok(Self { records })
     }
 
@@ -353,150 +81,6 @@ impl BTreeV2 {
         &self.records
     }
 }
-
-// ---------------------------------------------------------------------------
-// Internal recursive node parser
-// ---------------------------------------------------------------------------
-
-/// Parse one B-tree v2 node (internal or leaf) and accumulate chunk records.
-///
-/// `depth == 0` means this is a leaf node ("BTLF").
-/// `depth > 0`  means this is an internal node ("BTIN").
-#[allow(clippy::too_many_arguments)]
-fn parse_node(
-    file_data: &[u8],
-    node_addr: u64,
-    depth: u16,
-    num_records: u16,
-    record_size: u16,
-    btree_type: u8,
-    ndims: usize,
-    geom: &ChunkGeometry<'_>,
-    records: &mut Vec<ChunkRecord>,
-    recursion: u16,
-) -> Result<(), OxiH5Error> {
-    if recursion > MAX_DEPTH {
-        return Err(OxiH5Error::Format(
-            "BTreeV2: recursion limit reached".into(),
-        ));
-    }
-    if node_addr == UNDEF {
-        return Ok(());
-    }
-
-    let base = node_addr as usize;
-
-    // Both BTIN and BTLF start with: signature(4) + version(1) + type(1) = 6 bytes.
-    let sig_end = base
-        .checked_add(6)
-        .ok_or_else(|| OxiH5Error::Format("BTreeV2 node: address overflow".into()))?;
-    if sig_end > file_data.len() {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 node at {:#x}: truncated",
-            base
-        )));
-    }
-
-    let expected_sig: &[u8] = if depth == 0 { b"BTLF" } else { b"BTIN" };
-    let sig = &file_data[base..base + 4];
-    if sig != expected_sig {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 node at {base:#x} depth={depth}: expected {expected_sig:?}, got {sig:?}"
-        )));
-    }
-
-    let node_version = file_data[base + 4];
-    if node_version != 0 {
-        return Err(OxiH5Error::Format(format!(
-            "BTreeV2 node: unsupported version {node_version}"
-        )));
-    }
-
-    // Records start at offset 6 in the node.
-    let records_start = base + 6;
-    let record_count = num_records as usize;
-    let rs = record_size as usize;
-
-    if depth == 0 {
-        // ---------- Leaf node (BTLF) ----------
-        // Layout: sig(4) + ver(1) + type(1) + records(num_records * record_size) + checksum(4)
-        let records_end = records_start
-            .checked_add(record_count * rs)
-            .ok_or_else(|| OxiH5Error::Format("BTLF: record range overflow".into()))?;
-        if records_end > file_data.len() {
-            return Err(OxiH5Error::Format(format!(
-                "BTLF at {base:#x}: record data truncated (need {records_end}, have {})",
-                file_data.len()
-            )));
-        }
-
-        for i in 0..record_count {
-            let r_off = records_start + i * rs;
-            let rec = parse_chunk_record(&file_data[r_off..r_off + rs], btree_type, ndims, geom)?;
-            records.push(rec);
-        }
-    } else {
-        // ---------- Internal node (BTIN) ----------
-        // Layout: sig(4) + ver(1) + type(1)
-        //       + records(num_records * record_size)
-        //       + child_pointers((num_records+1) * (8 + child_nrecords_size))
-        //       + checksum(4)
-        //
-        // child_nrecords_size: enough bytes to hold max records per child.
-        // For simplicity we handle the common case where the child record count
-        // fits in a u16 (2 bytes).  HDF5 spec says it varies but 2 bytes covers
-        // most practical files.
-        let child_count = record_count + 1;
-
-        // Each child pointer: address(8) + num_records_in_child(variable).
-        // We'll attempt to read each child's record count as u16 LE.
-        let child_ptr_size = 8 + 2; // address + 2-byte record count (common case)
-
-        let records_end = records_start
-            .checked_add(record_count * rs)
-            .ok_or_else(|| OxiH5Error::Format("BTIN: record range overflow".into()))?;
-        let children_end = records_end
-            .checked_add(child_count * child_ptr_size)
-            .ok_or_else(|| OxiH5Error::Format("BTIN: children range overflow".into()))?;
-
-        if children_end > file_data.len() {
-            return Err(OxiH5Error::Format(format!(
-                "BTIN at {base:#x}: node data truncated (need {children_end}, have {})",
-                file_data.len()
-            )));
-        }
-
-        // Parse child pointers.
-        for c in 0..child_count {
-            let ptr_off = records_end + c * child_ptr_size;
-            let child_addr = read_u64_le(file_data, ptr_off)?;
-            let child_nrecords = read_u16_le(file_data, ptr_off + 8)?;
-
-            if child_addr == UNDEF {
-                continue;
-            }
-
-            parse_node(
-                file_data,
-                child_addr,
-                depth - 1,
-                child_nrecords,
-                record_size,
-                btree_type,
-                ndims,
-                geom,
-                records,
-                recursion + 1,
-            )?;
-        }
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Record parsing
-// ---------------------------------------------------------------------------
 
 /// Chunk geometry needed to turn a version-2 B-tree record into a
 /// [`ChunkRecord`].
@@ -514,87 +98,80 @@ pub struct ChunkGeometry<'a> {
     pub chunk_bytes: u32,
 }
 
-/// Parse a single chunk record from a slice of exactly `record_size` bytes.
-///
-/// The two chunk record types do **not** share a layout — this is the
-/// difference that used to make every unfiltered v2 B-tree chunked dataset
-/// decode as zeros:
+/// Parse a single chunk record.
 ///
 /// ```text
 /// type 10 (unfiltered):  address (8) + scaled[ndims] (8 each)
-/// type 11 (filtered):    address (8) + chunk_size (4) + filter_mask (4)
+/// type 11 (filtered):    address (8) + chunk size (1 to 8) + filter mask (4)
 ///                        + scaled[ndims] (8 each)
 /// ```
 ///
-/// An unfiltered record carries neither a size nor a filter mask: every chunk
-/// occupies exactly one uncompressed chunk's worth of bytes, and no filter can
-/// have been skipped because there is no filter pipeline.
+/// The chunk size takes as many bytes as the size of an uncompressed chunk
+/// calls for, which is whatever the record has left. An unfiltered record needs
+/// no size: every chunk occupies one uncompressed chunk's worth of bytes.
 fn parse_chunk_record(
     rec: &[u8],
     btree_type: u8,
     ndims: usize,
     geom: &ChunkGeometry<'_>,
 ) -> Result<ChunkRecord, OxiH5Error> {
-    // Bytes preceding the scaled coordinates.
-    let prefix = if btree_type == 11 { 16 } else { 8 };
-    if rec.len() < prefix {
-        return Err(OxiH5Error::Format(format!(
-            "chunk record: too short ({} bytes, need at least {prefix})",
+    let bad = || {
+        OxiH5Error::Format(format!(
+            "chunk record: {} bytes for type {btree_type} with {ndims} dimensions",
             rec.len()
-        )));
-    }
-
-    let read_u64_at = |o: usize| -> Result<u64, OxiH5Error> {
-        rec.get(o..o + 8)
-            .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .ok_or_else(|| OxiH5Error::Format(format!("chunk record: u64 at {o} out of range")))
+        ))
     };
-    let read_u32_at = |o: usize| -> Result<u32, OxiH5Error> {
-        rec.get(o..o + 4)
-            .and_then(|s| s.try_into().ok())
-            .map(u32::from_le_bytes)
-            .ok_or_else(|| OxiH5Error::Format(format!("chunk record: u32 at {o} out of range")))
-    };
-
-    let address = read_u64_at(0)?;
+    let scaled_start = ndims
+        .checked_mul(8)
+        .and_then(|n| rec.len().checked_sub(n))
+        .ok_or_else(bad)?;
+    let (prefix, scaled) = rec.split_at(scaled_start);
+    let (address, rest) = prefix.split_first_chunk::<8>().ok_or_else(bad)?;
     let (size, filter_mask) = if btree_type == 11 {
-        (read_u32_at(8)?, read_u32_at(12)?)
+        filtered_chunk_size(rest).ok_or_else(bad)??
+    } else if rest.is_empty() {
+        (geom.chunk_bytes, 0)
     } else {
-        (geom.chunk_bytes, 0u32)
+        return Err(bad());
     };
 
-    // Remaining bytes encode the scaled (chunk-grid) coordinates, one u64 each.
-    let scaled_bytes = rec.len() - prefix;
-    let offsets = if ndims == 0 {
-        Vec::new()
-    } else {
-        let needed = ndims.checked_mul(8).ok_or_else(|| {
-            OxiH5Error::Format("chunk record: scaled coordinate size overflows".into())
-        })?;
-        if scaled_bytes < needed {
-            return Err(OxiH5Error::Format(format!(
-                "chunk record: {scaled_bytes} bytes of scaled coordinates for {ndims} dimensions \
-                 (need {needed})"
-            )));
-        }
-        let mut offs = Vec::with_capacity(ndims);
-        for d in 0..ndims {
-            let scaled = read_u64_at(prefix + d * 8)?;
-            // Scale the chunk-grid coordinate up to an element offset, which is
-            // what the chunk assembler works in.
-            let extent = geom.chunk_dims.get(d).copied().unwrap_or(1);
-            offs.push(scaled.saturating_mul(extent));
-        }
-        offs
-    };
-
+    // Scale the chunk-grid coordinates up to element offsets, which is what the
+    // chunk assembler works in.
+    let offsets = scaled
+        .chunks_exact(8)
+        .enumerate()
+        .map(|(d, c)| {
+            let coordinate = c
+                .iter()
+                .rev()
+                .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+            coordinate.saturating_mul(geom.chunk_dims.get(d).copied().unwrap_or(1))
+        })
+        .collect();
     Ok(ChunkRecord {
-        address,
+        address: u64::from_le_bytes(*address),
         size,
         filter_mask,
         offsets,
     })
+}
+
+/// Split `size (1 to 8 bytes) + filter mask (4 bytes)`, as the elements of every
+/// filtered chunk index have it. `None` when the length does not fit.
+pub(crate) fn filtered_chunk_size(bytes: &[u8]) -> Option<Result<(u32, u32), OxiH5Error>> {
+    let (size, mask) = bytes.split_last_chunk::<4>()?;
+    if size.is_empty() || size.len() > 8 {
+        return None;
+    }
+    let size = size
+        .iter()
+        .rev()
+        .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    Some(
+        u32::try_from(size)
+            .map(|size| (size, u32::from_le_bytes(*mask)))
+            .map_err(|_| OxiH5Error::Format(format!("chunk of {size} bytes exceeds 4 GiB"))),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -748,7 +325,7 @@ mod tests {
         let id1: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         buf[r1 + 4..r1 + 12].copy_from_slice(&id1);
 
-        let ids = parse_name_index(&buf, 0, heap_id_len).expect("parse_name_index failed");
+        let ids = parse_name_index(&buf, 0, heap_id_len, None).expect("parse_name_index failed");
         assert_eq!(ids.len(), 2, "expected 2 heap IDs, got {}", ids.len());
         assert_eq!(ids[0], id0.to_vec(), "first heap_id mismatch");
         assert_eq!(ids[1], id1.to_vec(), "second heap_id mismatch");

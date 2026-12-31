@@ -3,6 +3,7 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use crate::btree_v2::ChunkRecord;
+use crate::limits;
 use crate::message::LayoutInfo;
 // Only reachable through `assemble_chunks_slice`'s call from the
 // non-parallel arm of `read_chunked_slice` below — gate the import to
@@ -46,6 +47,7 @@ pub struct ChunkSliceParams<'a> {
 pub(super) struct SliceElemConfig<'a> {
     pub(super) elem_size: usize,
     pub(super) fill_value: Option<&'a [u8]>,
+    pub(super) max_read_bytes: Option<usize>,
 }
 /// Read only the chunks that overlap with `ranges` from a chunked dataset.
 ///
@@ -82,6 +84,7 @@ pub fn read_chunked_slice(
         chunk_dims,
         index_type,
         single_chunk,
+        partial_chunks_unfiltered,
     } = layout
     else {
         return Err(OxiH5Error::Format(
@@ -149,30 +152,24 @@ pub fn read_chunked_slice(
             max_dims,
             elem_size,
             single_chunk: *single_chunk,
+            partial_chunks_unfiltered: *partial_chunks_unfiltered,
         },
         cache,
     )?;
 
+    // A fill value of the wrong width describes no element; read zeros instead.
+    let fill = fill_value.filter(|fv| fv.len() == elem_size);
+    let max_read_bytes = cache.and_then(ChunkIndexCache::max_read_bytes);
+    let chunk_len = limits::byte_len(&real_chunk_dims, elem_size)?;
+    // Filters can say that they produce a whole chunk from a few bytes.
+    if !pipeline.filters.is_empty() && !chunks_arc.is_empty() {
+        limits::check(chunk_len, max_read_bytes)?;
+    }
+
     #[cfg(feature = "parallel")]
     {
-        // Build a sparse-chunk fill buffer of the right size.
-        let make_sparse_fill = |n_elems: usize| -> Vec<u8> {
-            match fill_value {
-                Some(fv) if fv.len() == elem_size && elem_size > 0 => fv
-                    .iter()
-                    .cycle()
-                    .take(n_elems * elem_size)
-                    .cloned()
-                    .collect(),
-                _ => vec![0u8; n_elems * elem_size],
-            }
-        };
-
-        let out_dims: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
-        let out_elems: u64 = out_dims.iter().product();
-        let mut output = vec![0u8; out_elems as usize * elem_size];
-
-        let chunk_volume: u64 = real_chunk_dims.iter().product();
+        let output_len = limits::byte_len(&out_dims, elem_size)?;
+        let mut output = limits::alloc_filled(output_len, None, max_read_bytes)?;
 
         // Build chunk map: origin -> index in chunks_arc.
         let mut chunk_map: HashMap<Vec<u64>, usize> = HashMap::with_capacity(chunks_arc.len());
@@ -232,7 +229,7 @@ pub fn read_chunked_slice(
                         rec.filter_mask,
                         Some(pipeline),
                         elem_size,
-                        Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
+                        Some(chunk_len),
                     )?;
                     Ok((offsets, data))
                 },
@@ -252,7 +249,7 @@ pub fn read_chunked_slice(
             let chunk_data: std::borrow::Cow<[u8]> = if let Some(data) = decomp_map.get(&origin) {
                 std::borrow::Cow::Borrowed(data.as_slice())
             } else {
-                std::borrow::Cow::Owned(make_sparse_fill(chunk_volume as usize))
+                std::borrow::Cow::Owned(limits::alloc_filled(chunk_len, fill, max_read_bytes)?)
             };
 
             scatter_chunk_slice(
@@ -277,19 +274,14 @@ pub fn read_chunked_slice(
         ranges,
         SliceElemConfig {
             elem_size,
-            fill_value,
+            fill_value: fill,
+            max_read_bytes,
         },
         |raw, mask| {
             if pipeline.filters.is_empty() {
                 Ok(raw.to_vec())
             } else {
-                filters::apply_pipeline_sized(
-                    raw,
-                    pipeline,
-                    mask,
-                    elem_size,
-                    Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
-                )
+                filters::apply_pipeline_sized(raw, pipeline, mask, elem_size, Some(chunk_len))
             }
         },
     )
@@ -321,8 +313,8 @@ pub(super) fn assemble_chunks_slice(
     let out_dims: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
 
     // Total output buffer size.
-    let out_elems: u64 = out_dims.iter().product();
-    let mut output = vec![0u8; out_elems as usize * elem_size];
+    let output_len = limits::byte_len(&out_dims, elem_size)?;
+    let mut output = limits::alloc_filled(output_len, None, cfg.max_read_bytes)?;
 
     // Build a lookup map: chunk origin offsets → chunk record index.
     // Use a HashMap for O(1) lookup per chunk-grid cell.
@@ -338,7 +330,7 @@ pub(super) fn assemble_chunks_slice(
     let out_strides = row_major_strides(&out_dims);
     // Row-major strides for a single chunk (in elements).
     let chunk_strides = row_major_strides(chunk_dims);
-    let chunk_volume: u64 = chunk_dims.iter().product();
+    let chunk_len = limits::byte_len(chunk_dims, elem_size)?;
 
     // Reject a zero chunk dimension before dividing by it below: a
     // crafted/corrupted layout message could claim a zero-sized chunk
@@ -380,7 +372,7 @@ pub(super) fn assemble_chunks_slice(
         // Overlap of this chunk with the requested ranges.
         let ovl_start: Vec<u64> = (0..ndims).map(|d| ranges[d].start.max(origin[d])).collect();
         let ovl_end: Vec<u64> = (0..ndims)
-            .map(|d| ranges[d].end.min(origin[d] + chunk_dims[d]))
+            .map(|d| ranges[d].end.min(origin[d].saturating_add(chunk_dims[d])))
             .collect();
 
         // Skip degenerate overlaps (shouldn't happen given our ci range, but guard anyway).
@@ -396,26 +388,19 @@ pub(super) fn assemble_chunks_slice(
             let cr = &chunks[rec_idx];
             let addr = cr.address as usize;
             let sz = cr.size as usize;
-            let raw = file_data.get(addr..addr + sz).ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "chunk at {:#x} size {} extends beyond file ({} bytes)",
-                    addr,
-                    sz,
-                    file_data.len()
-                ))
-            })?;
+            let raw = file_data
+                .get(addr..addr.saturating_add(sz))
+                .ok_or_else(|| {
+                    OxiH5Error::Format(format!(
+                        "chunk at {:#x} size {} extends beyond file ({} bytes)",
+                        addr,
+                        sz,
+                        file_data.len()
+                    ))
+                })?;
             apply_filters(raw, cr.filter_mask)?
         } else {
-            let n_elems = chunk_volume as usize;
-            match fill_value {
-                Some(fv) if fv.len() == elem_size && elem_size > 0 => fv
-                    .iter()
-                    .cycle()
-                    .take(n_elems * elem_size)
-                    .cloned()
-                    .collect(),
-                _ => vec![0u8; n_elems * elem_size],
-            }
+            limits::alloc_filled(chunk_len, fill_value, cfg.max_read_bytes)?
         };
 
         // Overlap shape (number of elements per dimension in the intersection).

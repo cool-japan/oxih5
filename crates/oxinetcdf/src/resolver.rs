@@ -219,7 +219,9 @@ pub fn resolve_group_deep(
         }
 
         let full_path = build_path(group_path, ds_name);
-        let ds = match file.dataset(&full_path) {
+        // Only the header: the values stay unread until somebody asks, and a
+        // variable whose values cannot be read is still listed.
+        let ds = match file.dataset_info(&full_path) {
             Ok(d) => d,
             Err(_) => continue,
         };
@@ -236,7 +238,7 @@ pub fn resolve_group_deep(
             .map(|v| NcAttribute::new_with_view(v))
             .collect();
 
-        let shape: Vec<u64> = ds.shape.iter().map(|&s| s as u64).collect();
+        let shape: Vec<u64> = ds.shape().iter().map(|&s| s as u64).collect();
         let rank = shape.len();
 
         let dims = resolve_variable_axes(
@@ -256,7 +258,7 @@ pub fn resolve_group_deep(
 
         variables.push(NcVariable {
             name: ds_name.clone(),
-            dtype: ds.dtype.clone(),
+            dtype: ds.dtype().clone(),
             dims,
             shape,
             attrs: nc_attrs,
@@ -469,20 +471,17 @@ fn classify_dim_scale_name(name: Option<&str>) -> (Option<u64>, bool) {
 
 /// Determine a dimension-scale dataset's length and unlimited flag.
 ///
-/// Coordinate variables and unlimited dimensions have real (contiguous/chunked)
-/// storage and are read directly.  A pure-dimension placeholder written by
-/// netCDF-C has contiguous storage with an *undefined* data address, so
-/// [`H5File::dataset`] fails on it; its length is recovered from the `NAME`
-/// sentinel and it is never unlimited.
+/// Both are in the dataset's header.  The length in the `NAME` of a
+/// pure-dimension placeholder serves when that cannot be read.
 fn dim_scale_len_and_unlim(
     file: &H5File,
     full_path: &str,
     sentinel_len: Option<u64>,
 ) -> (u64, bool) {
-    match file.dataset(full_path) {
+    match file.dataset_info(full_path) {
         Ok(ds) => (
-            ds.shape.first().copied().unwrap_or(0) as u64,
-            ds.is_unlimited(),
+            ds.shape().first().copied().unwrap_or(0) as u64,
+            ds.max_dims().is_some_and(|m| m.contains(&u64::MAX)),
         ),
         Err(_) => (sentinel_len.unwrap_or(0), false),
     }

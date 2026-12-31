@@ -52,9 +52,8 @@ pub fn parse_datatype_consuming(body: &[u8], depth: usize) -> Result<(Dtype, usi
                 ByteOrder::Little
             };
             let signed = bit_fields_0 & 0x08 != 0;
-            // Version 1: Properties section is 4 bytes (bit_offset u16 + bit_precision u16).
-            // Version 2+: no separate Properties section (all encoded in class-bits).
-            let consumed = if version == 1 { 8 + 4 } else { 8 };
+            // Properties (every version): bit offset (2) + bit precision (2).
+            let consumed = 8 + 4;
             Ok((
                 Dtype::Int {
                     size: elem_size,
@@ -74,11 +73,10 @@ pub fn parse_datatype_consuming(body: &[u8], depth: usize) -> Result<(Dtype, usi
             } else {
                 ByteOrder::Little
             };
-            // Version 1: Properties section is 12 bytes
-            //   (bit_offset_exp u2, size_exp u1, bit_offset_mant u2, size_mant u1,
-            //    exponent_bias u4, pad/sign flags u2).
-            // Version 2+: no separate Properties section.
-            let consumed = if version == 1 { 8 + 12 } else { 8 };
+            // Properties (every version), 12 bytes: bit offset (2), bit
+            // precision (2), exponent location (1) and size (1), mantissa
+            // location (1) and size (1), exponent bias (4).
+            let consumed = 8 + 12;
             Ok((
                 Dtype::Float {
                     size: elem_size,
@@ -119,9 +117,8 @@ pub fn parse_datatype_consuming(body: &[u8], depth: usize) -> Result<(Dtype, usi
             } else {
                 ByteOrder::Little
             };
-            // Version 1: Properties section is 4 bytes (bit_offset u16 + bit_precision u16),
-            // same layout as Int. Version 2+: no separate Properties section.
-            let consumed = if version == 1 { 8 + 4 } else { 8 };
+            // Properties (every version): the same four bytes as an integer.
+            let consumed = 8 + 4;
             Ok((
                 Dtype::Bitfield {
                     size: elem_size,
@@ -206,7 +203,11 @@ pub fn parse_datatype_consuming(body: &[u8], depth: usize) -> Result<(Dtype, usi
                 Ok((
                     Dtype::String {
                         fixed_len: None,
+                        // The character set is in bits 8–11 of this type.
+                        // libhdf5 uses a one-byte integer as the base type,
+                        // which has none; other writers use a character.
                         charset: match &base_dtype {
+                            _ if body[2] & 0x0F != 0 => Charset::Utf8,
                             Dtype::String { charset, .. } => charset.clone(),
                             _ => Charset::Ascii,
                         },
@@ -236,61 +237,123 @@ pub fn parse_datatype_consuming(body: &[u8], depth: usize) -> Result<(Dtype, usi
 // Compound datatype (class 6)
 // ---------------------------------------------------------------------------
 
+/// Parse a class-6 (compound) datatype.
+///
+/// The member description differs between the three versions of the class:
+///
+/// ```text
+/// version 1   name (NUL, padded to 8)  offset (4)  dimensionality (1)
+///             reserved (3)  permutation (4)  reserved (4)  4 dim sizes (16)
+///             member type
+/// version 2   name (NUL, padded to 8)  offset (4)                member type
+/// version 3+  name (NUL, no padding)   offset (1–8, see below)   member type
+/// ```
+///
+/// From version 3 on, the offset takes only as many bytes as are needed to
+/// hold the record size.
 fn parse_compound(
     body: &[u8],
     version: u8,
-    _struct_size: usize,
+    struct_size: usize,
     depth: usize,
 ) -> Result<(Dtype, usize), OxiH5Error> {
     // Number of members = (body[1] | (body[2]<<8) | (body[3]<<16)) — 24-bit LE
     let nmembers = (body[1] as usize) | ((body[2] as usize) << 8) | ((body[3] as usize) << 16);
+    let offset_width = if version >= 3 {
+        bytes_to_hold(struct_size)
+    } else {
+        4
+    };
 
     let mut pos = 8usize; // properties start at byte 8
-    let mut fields = Vec::with_capacity(nmembers);
+
+    // The member count is whatever the file claims; the body bounds how many
+    // can really follow.
+    let mut fields = Vec::with_capacity(nmembers.min(body.len() / MIN_MEMBER_BYTES));
 
     for _ in 0..nmembers {
-        // Read NUL-terminated member name
         let (name, name_consumed) = read_nul_string_padded(body, pos, version)?;
         pos += name_consumed;
 
-        // Byte offset within compound (4 bytes for v1/v2, variable for v3)
-        if pos + 4 > body.len() {
-            return Err(OxiH5Error::Format(
-                "compound: truncated at member byte-offset".into(),
-            ));
-        }
-        let member_offset = read_u32_le(body, pos)? as usize;
-        pos += 4;
+        let member_offset = read_uint_le(body, pos, offset_width)?;
+        pos += offset_width;
 
-        if version == 1 {
-            // Version 1: after byte_offset (4), skip the per-member legacy dimensionality info:
-            //   dimensionality (1) + reserved (3) + permutation_index (4) + reserved (4)
-            //   + dim_sizes (4*4 = 16) = 28 bytes.
-            if pos + 28 > body.len() {
-                return Err(OxiH5Error::Format(
-                    "compound v1: truncated at dim info".into(),
-                ));
+        // Version 1 alone describes array members here instead of through the
+        // array class, which did not exist yet.
+        let mut legacy_dims = Vec::new();
+        if version <= 1 {
+            let info = body.get(pos..pos + 28).ok_or_else(|| {
+                OxiH5Error::Format("compound v1: truncated at dimension info".into())
+            })?;
+            let ndims = info[0] as usize;
+            if ndims > 4 {
+                return Err(OxiH5Error::Format(format!(
+                    "compound v1: member '{name}' has {ndims} dimensions, at most 4 are possible"
+                )));
+            }
+            for d in 0..ndims {
+                legacy_dims.push(read_u32_le(info, 12 + d * 4)? as usize);
             }
             pos += 28;
         }
 
-        // Parse inline member type
-        if pos >= body.len() {
-            return Err(OxiH5Error::Format(
-                "compound: truncated before member type".into(),
-            ));
-        }
-        let (member_dtype, type_consumed) = parse_datatype_consuming(&body[pos..], depth + 1)?;
+        let member_body = body
+            .get(pos..)
+            .ok_or_else(|| OxiH5Error::Format("compound: truncated before member type".into()))?;
+        let (member_dtype, type_consumed) = parse_datatype_consuming(member_body, depth + 1)?;
         pos += type_consumed;
 
         fields.push(CompoundField {
             name,
             offset: member_offset,
-            dtype: member_dtype,
+            dtype: if legacy_dims.is_empty() {
+                member_dtype
+            } else {
+                Dtype::Array {
+                    base: Box::new(member_dtype),
+                    dims: legacy_dims,
+                }
+            },
         });
     }
 
-    Ok((Dtype::Compound { fields }, pos))
+    Ok((
+        Dtype::Compound {
+            fields,
+            size: struct_size,
+        },
+        pos,
+    ))
+}
+
+/// Fewest bytes a compound member can take: an empty name, a one-byte offset
+/// and a bare datatype header.
+const MIN_MEMBER_BYTES: usize = 10;
+
+/// Number of bytes needed to hold `value`, at least one.
+fn bytes_to_hold(value: usize) -> usize {
+    ((usize::BITS - value.leading_zeros()) as usize)
+        .div_ceil(8)
+        .max(1)
+}
+
+/// Read a little-endian unsigned integer of `width` (1–8) bytes.
+fn read_uint_le(data: &[u8], pos: usize, width: usize) -> Result<usize, OxiH5Error> {
+    let bytes = pos
+        .checked_add(width)
+        .and_then(|end| data.get(pos..end))
+        .ok_or_else(|| {
+            OxiH5Error::Format(format!(
+                "read_uint_le: {width} bytes at {pos} out of bounds (len={})",
+                data.len()
+            ))
+        })?;
+    let value = bytes
+        .iter()
+        .rev()
+        .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    usize::try_from(value)
+        .map_err(|_| OxiH5Error::Format(format!("read_uint_le: value {value} exceeds usize")))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,18 +378,23 @@ fn parse_enum(
     let (base_dtype, base_consumed) = parse_datatype_consuming(&body[8..], depth + 1)?;
     let mut pos = 8 + base_consumed;
 
-    // Member names: NUL-terminated, padded to 8-byte boundary for v1, not padded for v2+
-    let mut member_names: Vec<String> = Vec::with_capacity(nmembers);
+    // Member names: NUL-terminated, padded to 8-byte boundary for v1 and v2, not padded for v3+
+    let mut member_names: Vec<String> = Vec::with_capacity(nmembers.min(body.len()));
     for _ in 0..nmembers {
         let (name, consumed) = read_nul_string_padded(body, pos, version)?;
         member_names.push(name);
         pos += consumed;
     }
 
-    // Member values: each is `base_size` bytes (LE integer)
-    let mut members = Vec::with_capacity(nmembers);
+    // Member values: each is `base_size` bytes, encoded like the base type.
+    let Dtype::Int { signed, order, .. } = base_dtype else {
+        return Err(OxiH5Error::Format(format!(
+            "enum: the base type is {base_dtype}, not an integer"
+        )));
+    };
+    let mut members = Vec::with_capacity(member_names.len());
     for (i, name) in member_names.into_iter().enumerate() {
-        if pos + base_size > body.len() {
+        if base_size > body.len().saturating_sub(pos) {
             return Err(OxiH5Error::Format(format!(
                 "enum: truncated at member value {} (pos={} base_size={} body_len={})",
                 i,
@@ -335,7 +403,17 @@ fn parse_enum(
                 body.len()
             )));
         }
-        let value = read_int_as_i64(&body[pos..pos + base_size])?;
+        let mut value = body[pos..pos + base_size].to_vec();
+        // They are stored as the elements are, maybe with fewer bits.
+        if let Some(&[o0, o1, p0, p1]) = body.get(16..20) {
+            let (offset, precision) = (u16::from_le_bytes([o0, o1]), u16::from_le_bytes([p0, p1]));
+            let (offset, precision) = (usize::from(offset), usize::from(precision));
+            if precision > 0 && precision < base_size * 8 && offset + precision <= base_size * 8 {
+                let big_endian = order == ByteOrder::Big;
+                crate::numbers::widen_integer(&mut value, big_endian, signed, precision, offset);
+            }
+        }
+        let value = read_int_as_i64(&value, signed, order)?;
         pos += base_size;
         members.push((name, value));
     }
@@ -426,7 +504,7 @@ fn parse_array(body: &[u8], version: u8, depth: usize) -> Result<(Dtype, usize),
 // ---------------------------------------------------------------------------
 
 /// Read a NUL-terminated string from `body` at `pos`.
-/// For version 1, pad to 8-byte boundary. For version 2+, no padding.
+/// Versions 1 and 2 pad to an 8-byte boundary; version 3 and later do not pad.
 fn read_nul_string_padded(
     body: &[u8],
     pos: usize,
@@ -448,7 +526,7 @@ fn read_nul_string_padded(
         .to_string();
     // raw length includes the NUL byte
     let raw_len = nul_pos + 1;
-    let consumed = if version <= 1 {
+    let consumed = if version <= 2 {
         // Pad to 8-byte boundary
         (raw_len + 7) & !7
     } else {
@@ -457,20 +535,27 @@ fn read_nul_string_padded(
     Ok((name, consumed))
 }
 
-/// Read up to 8 bytes as a little-endian signed integer.
-fn read_int_as_i64(bytes: &[u8]) -> Result<i64, OxiH5Error> {
-    match bytes.len() {
-        1 => Ok(bytes[0] as i8 as i64),
-        2 => Ok(i16::from_le_bytes([bytes[0], bytes[1]]) as i64),
-        4 => Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64),
-        8 => Ok(i64::from_le_bytes(bytes.try_into().map_err(|_| {
-            OxiH5Error::Format("read_int_as_i64: slice error".into())
-        })?)),
-        n => Err(OxiH5Error::Format(format!(
+/// Read an integer of 1 to 8 bytes.
+///
+/// An unsigned value above `i64::MAX` keeps its bit pattern.
+fn read_int_as_i64(bytes: &[u8], signed: bool, order: ByteOrder) -> Result<i64, OxiH5Error> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return Err(OxiH5Error::Format(format!(
             "read_int_as_i64: unsupported size {}",
-            n
-        ))),
+            bytes.len()
+        )));
     }
+    let push = |acc: u64, &b: &u8| (acc << 8) | u64::from(b);
+    let raw = match order {
+        ByteOrder::Little => bytes.iter().rev().fold(0, push),
+        ByteOrder::Big => bytes.iter().fold(0, push),
+    };
+    let unused_bits = 64 - 8 * bytes.len();
+    Ok(if signed {
+        ((raw << unused_bits) as i64) >> unused_bits
+    } else {
+        raw as i64
+    })
 }
 
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, OxiH5Error> {
@@ -831,7 +916,8 @@ mod tests {
 
         let dtype = parse_datatype(&body).unwrap();
         match dtype {
-            Dtype::Compound { fields } => {
+            Dtype::Compound { fields, size } => {
+                assert_eq!(size, 8);
                 assert_eq!(fields.len(), 2);
                 assert_eq!(fields[0].name, "x");
                 assert_eq!(fields[0].offset, 0);

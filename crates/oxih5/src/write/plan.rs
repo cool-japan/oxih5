@@ -22,14 +22,15 @@ use std::collections::HashMap;
 
 use oxih5_core::OxiH5Error;
 
-use super::btree_v1;
-use super::btree_v2::NameIndexWriter;
+use super::attr_storage::{self, AttrHeader, AttrStorage};
+use super::btree_v1::{self, NodeWidths};
+use super::dense::{fits_header_message, DenseAddrs, DenseEntry, DenseStorage};
 use super::elem::{self, ResolvedAttr};
 use super::format;
-use super::fractal_heap::FractalHeapWriter;
 use super::link::{LinkInfo, LinkMsg, LinkValue};
 use super::oh;
 use super::payload::{self, Payload};
+use super::refs::PlannedRefs;
 use super::tree::{DatasetDesc, GroupNode, LinkKind};
 use super::{chunked, pad8};
 
@@ -39,14 +40,10 @@ const MIN_HEAP_DATA_SIZE: usize = 88;
 /// Most links a new-style group keeps in its own object header before moving
 /// them into a fractal heap.
 ///
-/// libhdf5's default `max_compact` for a group creation property list.  Below
+/// libhdf5's default `max_compact` for a group creation property list.  Up to
 /// it the links are object-header messages a reader finds by walking the
-/// header; at it and above, a fractal heap plus a version-2 name index.
+/// header; above it, or when one is too long for a message, see [`DenseStorage`].
 const MAX_COMPACT_LINKS: usize = 8;
-
-/// The "undefined address" sentinel a compact group's Link Info message carries
-/// in place of a fractal heap and a name index.
-const UNDEFINED_ADDRESS: u64 = u64::MAX;
 
 // ---------------------------------------------------------------------------
 // Plan structures
@@ -75,6 +72,8 @@ pub(super) struct DatasetPlan<'a> {
     pub(super) desc: &'a DatasetDesc,
     /// The dataset's attributes, resolved before its header was sized.
     pub(super) attrs: Vec<ResolvedAttr<'a>>,
+    /// Set when the attributes call for a version-2 object header.
+    pub(super) attr_header: Option<AttrHeader>,
     /// The dataset's data area, filtered if it carries a filter.
     ///
     /// Built *before* anything is sized, because a compressed dataset's length
@@ -100,8 +99,11 @@ pub(super) struct DatasetPlan<'a> {
     /// then the element size); empty for a contiguous dataset.
     pub(super) chunk_dims: Vec<u32>,
     /// Global-heap object index of each string, for a vlen-string dataset, or
-    /// of each sequence, for a vlen-sequence dataset.
+    /// of each sequence, for a vlen-sequence dataset; or of the one object with
+    /// the sources of a virtual dataset.
     pub(super) vlen_obj_idx: Vec<u32>,
+    /// The file addresses inside the dataset's elements, on their way there.
+    pub(super) refs: PlannedRefs<'a>,
     /// Object header reference count: one, plus one per hard alias that names
     /// this dataset.  Filled by [`GroupPlan::apply_refcounts`].
     pub(super) refcount: u32,
@@ -150,7 +152,7 @@ pub(super) struct LinkStorage {
     /// The Link Info message's own fields.
     pub(super) info: LinkInfo,
     /// Set when the links live in a fractal heap rather than in the header.
-    pub(super) dense: Option<DenseLinks>,
+    pub(super) dense: Option<DenseStorage>,
 }
 
 impl LinkStorage {
@@ -163,27 +165,52 @@ impl LinkStorage {
         }
     }
 
-    /// Address of the fractal heap, or the undefined sentinel when compact.
-    pub(super) fn fractal_heap_addr(&self) -> u64 {
+    /// Addresses of the heap and its indexes, undefined when compact.
+    pub(super) fn addrs(&self) -> DenseAddrs {
         self.dense
             .as_ref()
-            .map_or(UNDEFINED_ADDRESS, |dense| dense.heap.header_addr())
-    }
-
-    /// Address of the name index, or the undefined sentinel when compact.
-    pub(super) fn name_index_addr(&self) -> u64 {
-        self.dense
-            .as_ref()
-            .map_or(UNDEFINED_ADDRESS, |dense| dense.index.header_addr())
+            .map_or_else(DenseAddrs::default, DenseStorage::addrs)
     }
 }
 
-/// The two structures a dense group's links live in.
-pub(super) struct DenseLinks {
-    /// Holds the link message bytes as heap objects.
-    pub(super) heap: FractalHeapWriter,
-    /// Maps each link name's hash to the heap ID that retrieves it.
-    pub(super) index: NameIndexWriter,
+/// An object that is in the file already.
+#[derive(Debug, Clone)]
+pub(crate) struct ExistingObject {
+    /// Address of its object header.
+    pub(crate) address: u64,
+    /// A group, not a dataset or a committed datatype.
+    pub(crate) is_group: bool,
+    /// The shape of a dataset.
+    pub(crate) shape: Option<Vec<usize>>,
+}
+
+/// Finds an object by its path.
+type Finder<'a> = dyn Fn(&str) -> Option<ExistingObject> + 'a;
+
+/// The file that is written to: nothing, for a new one.
+#[derive(Default)]
+pub(crate) struct Base<'a> {
+    /// Address of the object that the writer's root group stands for.
+    pub(crate) root: Option<u64>,
+    /// Finds an object by its path from the file's root, without a leading `/`.
+    pub(crate) find: Option<&'a Finder<'a>>,
+    /// How wide the nodes of its trees are.
+    pub(crate) widths: NodeWidths,
+}
+
+impl Base<'_> {
+    pub(super) fn find(&self, path: &str) -> Option<ExistingObject> {
+        self.find.and_then(|find| find(path))
+    }
+}
+
+/// The path of a member of the group at `prefix`, without a leading `/`.
+pub(super) fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
 }
 
 /// Where one group's local heap and symbol table live.
@@ -204,19 +231,25 @@ pub(super) struct GroupPlan<'a> {
     pub(super) node: &'a GroupNode,
     /// The group's attributes, resolved before its header was sized.
     pub(super) attrs: Vec<ResolvedAttr<'a>>,
+    /// Set when the attributes call for a version-2 object header.
+    pub(super) attr_header: Option<AttrHeader>,
     /// Address of the group's object header.
     pub(super) oh_addr: usize,
     /// Bytes reserved for that object header.
     pub(super) oh_size: usize,
+    /// Whether the group is in the file already, and only gets new members and
+    /// attributes. Then `oh_addr` is where it is, `oh_size` is 0, and it has no
+    /// structures of its own here.
+    pub(super) exists: bool,
     /// The group's local heap and symbol table.
     ///
-    /// Present for **every** group, new-style ones included: libhdf5 leaves the
+    /// Present for **every** new group, new-style ones included: libhdf5 leaves the
     /// symbol table structures in place when it converts a group to link
     /// messages, and the parent's symbol table entry keeps caching their
     /// addresses.  Reproducing that means a new-style group's entry stays a
     /// perfectly ordinary `cache_type = 1` entry pointing at real (empty)
     /// structures, rather than at addresses of things that do not exist.
-    pub(super) sym: SymPlan,
+    pub(super) sym: Option<SymPlan>,
     /// The group's links, in sorted order.
     pub(super) links: Vec<Link<'a>>,
     /// New-style link storage; `None` for an old-style symbol-table group.
@@ -356,10 +389,11 @@ fn build_local_heap(node: &GroupNode, links: &[Link<'_>]) -> LocalHeap {
 fn plan_sym_table(
     node: &GroupNode,
     links: &[Link<'_>],
+    widths: NodeWidths,
     current: &mut usize,
 ) -> Result<SymPlan, OxiH5Error> {
     let heap = build_local_heap(node, links);
-    let mut table = btree_v1::SymTable::plan(links.len())?;
+    let mut table = btree_v1::SymTable::plan(links.len(), widths)?;
 
     let btree_addr = *current;
     *current += table.btree_bytes();
@@ -401,6 +435,8 @@ fn plan_sym_table(
 /// if the filter rejects its own parameters.
 fn plan_dataset<'a>(
     ds: &'a DatasetDesc,
+    attr_options: AttrStorage,
+    widths: NodeWidths,
     current: &mut usize,
 ) -> Result<DatasetPlan<'a>, OxiH5Error> {
     // Attributes are resolved before anything is sized.  Object references are
@@ -425,12 +461,25 @@ fn plan_dataset<'a>(
     let payload = payload::build(ds, &chunk_shape)?;
 
     let oh_addr = *current;
-    let oh_size = oh::oh_size(&oh::dataset_oh_msgs(ds, &chunk_dims, &attrs))?;
+    let other_msgs = oh::dataset_oh_msgs(ds, &chunk_dims, &[]).len();
+    let mut attr_header = AttrHeader::plan(attr_options, &attrs, other_msgs)?;
+    let header_attrs = attr_storage::header_attrs(attr_header.as_ref(), &attrs);
+    let oh_size = attr_storage::header_size(
+        attr_header.as_ref(),
+        &oh::dataset_oh_msgs(ds, &chunk_dims, header_attrs),
+    )?;
     *current += oh_size;
+    attr_storage::assign(&mut attr_header, current);
 
-    let chunk_tree = match &payload {
-        Payload::Chunked(images) => {
-            let mut tree = chunked::ChunkTree::plan(ds.shape.len(), images.len(), ds.elem_size())?;
+    let chunks = match &payload {
+        Payload::Chunked(images) => Some(images.len()),
+        Payload::Later => Some(chunked::chunk_count(&ds.shape, &chunk_shape)?),
+        _ => None,
+    };
+    let chunk_tree = match chunks {
+        Some(count) => {
+            let mut tree =
+                chunked::ChunkTree::plan(ds.shape.len(), count, ds.elem_size(), widths.chunk)?;
             tree.assign(*current);
             *current += tree.bytes();
             Some(tree)
@@ -445,6 +494,7 @@ fn plan_dataset<'a>(
     Ok(DatasetPlan {
         desc: ds,
         attrs,
+        attr_header,
         payload,
         oh_addr,
         oh_size,
@@ -455,6 +505,7 @@ fn plan_dataset<'a>(
         chunk_shape,
         chunk_dims,
         vlen_obj_idx: Vec::new(),
+        refs: PlannedRefs::new(&ds.refs),
         // One name reaches every object until a hard alias adds another; see
         // [`GroupPlan::apply_refcounts`].
         refcount: 1,
@@ -500,14 +551,14 @@ fn planned_link(node: &GroupNode, link: &Link<'_>, track_order: bool) -> Planned
 /// the addresses are filled in afterwards by [`LinkStorage::assign`].
 ///
 /// A group at or below [`MAX_COMPACT_LINKS`] members keeps its links in its own
-/// object header; a larger one gets a fractal heap and a version-2 name index,
-/// both sized from the link messages' *lengths*, which are final even though
-/// their hard-link addresses are not.
+/// object header, unless one is too long for a header message; any other gets
+/// [`DenseStorage`], sized from the link messages' *lengths*, which are final
+/// even though their hard-link addresses are not.
 ///
 /// # Errors
 ///
 /// Returns `OxiH5Error::Format` if a link message cannot be encoded, or if the
-/// links together do not fit the one direct block the heap writer emits.
+/// links together exceed the 4 GiB a link heap can address.
 fn build_link_storage(node: &GroupNode) -> Result<LinkStorage, OxiH5Error> {
     // Emission order is creation order when the group tracks it, and name order
     // otherwise — the same order an old-style group would have used, so turning
@@ -524,34 +575,26 @@ fn build_link_storage(node: &GroupNode) -> Result<LinkStorage, OxiH5Error> {
 
     let info = LinkInfo {
         creation_order_tracked: node.track_order,
+        creation_order_indexed: node.index_order,
         max_creation_order: node.next_creation_order,
     };
 
-    if links.len() <= MAX_COMPACT_LINKS {
-        return Ok(LinkStorage {
-            links,
-            info,
-            dense: None,
+    let mut entries = Vec::with_capacity(links.len());
+    for (link, source) in links.iter().zip(&ordered) {
+        entries.push(DenseEntry {
+            name: source.name,
+            size: link.msg.body_size()?,
+            creation_order: source.creation_order,
         });
     }
-
-    let mut sizes = Vec::with_capacity(links.len());
-    for link in &links {
-        sizes.push(link.msg.body_size()?);
-    }
-    let heap = FractalHeapWriter::plan(&sizes)?;
-
-    let mut entries = Vec::with_capacity(links.len());
-    for (index, link) in links.iter().enumerate() {
-        entries.push((link.msg.name.clone(), heap.heap_id(index)?));
-    }
-    let index = NameIndexWriter::plan(entries)?;
-
-    Ok(LinkStorage {
-        links,
-        info,
-        dense: Some(DenseLinks { heap, index }),
-    })
+    let compact =
+        links.len() <= MAX_COMPACT_LINKS && entries.iter().all(|e| fits_header_message(e.size));
+    let dense = if compact {
+        None
+    } else {
+        Some(DenseStorage::links(&entries, node.index_order)?)
+    };
+    Ok(LinkStorage { links, info, dense })
 }
 
 impl LinkStorage {
@@ -560,10 +603,7 @@ impl LinkStorage {
     /// A compact group has nothing to place and leaves the cursor alone.
     fn assign(&mut self, current: &mut usize) {
         if let Some(dense) = &mut self.dense {
-            dense.heap.assign(*current);
-            *current += dense.heap.bytes();
-            dense.index.assign(*current);
-            *current += dense.index.bytes();
+            dense.assign(current);
         }
     }
 }
@@ -590,8 +630,34 @@ impl LinkStorage {
 /// will lay out, or if one of its datasets or sub-groups cannot be planned.
 pub(super) fn plan_group<'a>(
     node: &'a GroupNode,
+    path: &str,
+    base: &Base<'_>,
     current: &mut usize,
 ) -> Result<GroupPlan<'a>, OxiH5Error> {
+    let existing = if path.is_empty() {
+        base.root
+    } else {
+        base.find(path).filter(|o| o.is_group).map(|o| o.address)
+    };
+    if let Some(address) = existing {
+        let (datasets, groups) = plan_members(node, path, base, current)?;
+        return Ok(GroupPlan {
+            node,
+            attrs: elem::resolve_attrs(&node.attrs),
+            attr_header: None,
+            oh_addr: usize::try_from(address).map_err(|_| OxiH5Error::DataTruncated)?,
+            oh_size: 0,
+            exists: true,
+            sym: None,
+            links: collect_links(node),
+            link_storage: None,
+            link_addrs: vec![None; node.links.len()],
+            refcount: 1,
+            datasets,
+            groups,
+        });
+    }
+
     let attrs = elem::resolve_attrs(&node.attrs);
     let links = sorted_links(node);
 
@@ -601,43 +667,40 @@ pub(super) fn plan_group<'a>(
     // cursor is walked past the header first: the header sits at the group's
     // own address, exactly as it does in the old-style case.
     let oh_addr = *current;
-    let (link_storage, oh_size) = if node.is_link_style() {
-        let mut storage = build_link_storage(node)?;
-        let size = oh::oh_size(&oh::link_group_oh_msgs(&storage, &attrs)?)?;
-        *current += size;
-        storage.assign(current);
-        (Some(storage), size)
+    let mut link_storage = if node.is_link_style() {
+        Some(build_link_storage(node)?)
     } else {
-        let size = oh::oh_size(&oh::group_oh_msgs(&attrs))?;
-        *current += size;
-        (None, size)
+        None
     };
+    let oh_msgs = |attrs| match &link_storage {
+        Some(storage) => oh::link_group_oh_msgs(storage, attrs),
+        None => Ok(oh::group_oh_msgs(attrs)),
+    };
+    let mut attr_header = AttrHeader::plan(node.attr_storage, &attrs, oh_msgs(&[])?.len())?;
+    let header_attrs = attr_storage::header_attrs(attr_header.as_ref(), &attrs);
+    let oh_size = attr_storage::header_size(attr_header.as_ref(), &oh_msgs(header_attrs)?)?;
+    *current += oh_size;
+    if let Some(storage) = &mut link_storage {
+        storage.assign(current);
+    }
+    attr_storage::assign(&mut attr_header, current);
 
     // Every group owns a symbol table, new-style ones included: libhdf5 leaves
     // the structures behind when it converts a group, and the parent's cached
     // entry keeps pointing at them.  A new-style group's table is empty — its
     // members are links, not symbol table entries.
     let sym_links: &[Link<'_>] = if node.is_link_style() { &[] } else { &links };
-    let sym = plan_sym_table(node, sym_links, current)?;
-
-    let mut datasets = Vec::with_capacity(node.datasets.len());
-    for ds in &node.datasets {
-        datasets.push(plan_dataset(ds, current)?);
-    }
-
-    // Recursion depth is bounded by `tree::MAX_PATH_DEPTH`: a group at depth n
-    // can only have been created by a path carrying n components.
-    let mut groups = Vec::with_capacity(node.groups.len());
-    for child in &node.groups {
-        groups.push(plan_group(child, current)?);
-    }
+    let sym = plan_sym_table(node, sym_links, base.widths, current)?;
+    let (datasets, groups) = plan_members(node, path, base, current)?;
 
     Ok(GroupPlan {
         node,
         attrs,
+        attr_header,
         oh_addr,
         oh_size,
-        sym,
+        exists: false,
+        sym: Some(sym),
         links,
         link_storage,
         link_addrs: vec![None; node.links.len()],
@@ -645,6 +708,33 @@ pub(super) fn plan_group<'a>(
         datasets,
         groups,
     })
+}
+
+/// Plan the datasets of a group, then its sub-groups.
+fn plan_members<'a>(
+    node: &'a GroupNode,
+    path: &str,
+    base: &Base<'_>,
+    current: &mut usize,
+) -> Result<(Vec<DatasetPlan<'a>>, Vec<GroupPlan<'a>>), OxiH5Error> {
+    let mut datasets = Vec::with_capacity(node.datasets.len());
+    for ds in &node.datasets {
+        let attr_options = node.dataset_attr_storage.get(&ds.name);
+        datasets.push(plan_dataset(
+            ds,
+            attr_options.copied().unwrap_or_default(),
+            base.widths,
+            current,
+        )?);
+    }
+
+    // Recursion depth is bounded by `tree::MAX_PATH_DEPTH`: a group at depth n
+    // can only have been created by a path carrying n components.
+    let mut groups = Vec::with_capacity(node.groups.len());
+    for child in &node.groups {
+        groups.push(plan_group(child, &join(path, &child.name), base, current)?);
+    }
+    Ok((datasets, groups))
 }
 
 // ---------------------------------------------------------------------------
@@ -660,15 +750,11 @@ impl<'a> GroupPlan<'a> {
     /// *is* their name, so the two spellings an object reference may use are one
     /// key rather than two.
     pub(super) fn collect_addresses(&self, prefix: &str, map: &mut HashMap<String, u64>) {
-        let child_path = |name: &str| {
-            if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}/{name}")
-            }
-        };
+        let child_path = |name: &str| join(prefix, name);
 
-        map.insert(prefix.to_string(), self.oh_addr as u64);
+        if !self.exists {
+            map.insert(prefix.to_string(), self.oh_addr as u64);
+        }
         for ds in &self.datasets {
             map.insert(child_path(&ds.desc.name), ds.oh_addr as u64);
         }
@@ -698,7 +784,7 @@ impl<'a> GroupPlan<'a> {
     /// target is not an object in this file.
     pub(super) fn resolve_link_targets(
         &mut self,
-        path_to_addr: &HashMap<String, u64>,
+        address_of: &dyn Fn(&str) -> Option<u64>,
         counts: &mut HashMap<u64, u32>,
     ) -> Result<(), OxiH5Error> {
         for (index, link) in self.node.links.iter().enumerate() {
@@ -708,7 +794,7 @@ impl<'a> GroupPlan<'a> {
             // "/a/b" and "a/b" are the same object; the map is keyed by the
             // latter, which is also what `collect_addresses` records.
             let key = target.trim_start_matches('/');
-            let addr = path_to_addr.get(key).copied().ok_or_else(|| {
+            let addr = address_of(key).ok_or_else(|| {
                 OxiH5Error::Format(format!(
                     "hard link '{}' names '{target}', which is not an object in this file",
                     link.name
@@ -720,7 +806,7 @@ impl<'a> GroupPlan<'a> {
             *counts.entry(addr).or_insert(0) += 1;
         }
         for grp in &mut self.groups {
-            grp.resolve_link_targets(path_to_addr, counts)?;
+            grp.resolve_link_targets(address_of, counts)?;
         }
         Ok(())
     }
@@ -789,14 +875,14 @@ impl<'a> GroupPlan<'a> {
     /// reference cannot be resolved.
     pub(super) fn fill_obj_refs(
         &mut self,
-        path_to_addr: &HashMap<String, u64>,
+        address_of: &dyn Fn(&str) -> Option<u64>,
     ) -> Result<(), OxiH5Error> {
-        elem::fill_obj_refs(&mut self.attrs, path_to_addr)?;
+        elem::fill_obj_refs(&mut self.attrs, address_of)?;
         for ds in &mut self.datasets {
-            elem::fill_obj_refs(&mut ds.attrs, path_to_addr)?;
+            elem::fill_obj_refs(&mut ds.attrs, address_of)?;
         }
         for grp in &mut self.groups {
-            grp.fill_obj_refs(path_to_addr)?;
+            grp.fill_obj_refs(address_of)?;
         }
         Ok(())
     }
@@ -813,6 +899,10 @@ impl<'a> GroupPlan<'a> {
     /// empty sequence — so the index vector carries a 0 in that slot.
     pub(super) fn register_vlen_strings(&mut self, gcol: &mut oxih5_format::GlobalHeapWriter) {
         for ds in &mut self.datasets {
+            if let Some(mapping) = ds.desc.virtual_mapping() {
+                ds.vlen_obj_idx = vec![gcol.write_bytes(mapping)];
+                continue;
+            }
             ds.vlen_obj_idx = match (&ds.desc.vlen_strings, &ds.desc.vlen_seqs) {
                 (Some(strings), _) => strings.iter().map(|s| gcol.write_string(s)).collect(),
                 (None, Some(seqs)) => seqs
@@ -875,7 +965,8 @@ impl<'a> GroupPlan<'a> {
 mod tests {
     use super::*;
     use crate::write::elem::ElemType;
-    use crate::write::tree::{Filter, Storage};
+    use crate::write::refs::ValueRefs;
+    use crate::write::tree::{Filter, MaxShape, Storage};
 
     fn dataset(name: &str) -> DatasetDesc {
         DatasetDesc {
@@ -889,6 +980,7 @@ mod tests {
             dtype: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         }
     }
@@ -903,7 +995,7 @@ mod tests {
             attrs: Vec::new(),
             storage: Storage::Chunked {
                 chunk_shape: Vec::new(),
-                unlimited_dim0: false,
+                max_shape: MaxShape::Fixed,
             },
             filter: Some(Filter {
                 deflate: Some(6),
@@ -912,6 +1004,7 @@ mod tests {
             dtype: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         }
     }
@@ -994,7 +1087,7 @@ mod tests {
         root.push_dataset(dataset("after"));
 
         let mut current = format::ROOT_OH_ADDR;
-        let plan = plan_group(&root, &mut current).expect("plan");
+        let plan = plan_group(&root, "", &Base::default(), &mut current).expect("plan");
         let packed = &plan.datasets[0];
         let after = &plan.datasets[1];
 
@@ -1046,7 +1139,7 @@ mod tests {
         root.push_group(a);
 
         let mut current = format::ROOT_OH_ADDR;
-        let plan = plan_group(&root, &mut current).expect("plan");
+        let plan = plan_group(&root, "", &Base::default(), &mut current).expect("plan");
 
         assert_eq!(plan.oh_addr, format::ROOT_OH_ADDR);
         let a_plan = &plan.groups[0];
@@ -1057,9 +1150,13 @@ mod tests {
         assert!(current > b_plan.datasets[0].data_addr);
 
         // Each group owns its own symbol table, at its own address.
-        assert_ne!(plan.sym.heap_hdr_addr, a_plan.sym.heap_hdr_addr);
-        assert_ne!(a_plan.sym.heap_hdr_addr, b_plan.sym.heap_hdr_addr);
-        assert_ne!(plan.sym.table.root_addr(), a_plan.sym.table.root_addr());
+        let sym = |p: &GroupPlan<'_>| {
+            let sym = p.sym.as_ref().expect("a new group");
+            (sym.heap_hdr_addr, sym.table.root_addr())
+        };
+        assert_ne!(sym(&plan).0, sym(a_plan).0);
+        assert_ne!(sym(a_plan).0, sym(b_plan).0);
+        assert_ne!(sym(&plan).1, sym(a_plan).1);
     }
 
     /// The address map keys every object by its path, root items by bare name,
@@ -1075,7 +1172,7 @@ mod tests {
         root.push_group(a);
 
         let mut current = format::ROOT_OH_ADDR;
-        let plan = plan_group(&root, &mut current).expect("plan");
+        let plan = plan_group(&root, "", &Base::default(), &mut current).expect("plan");
         let mut map = HashMap::new();
         plan.collect_addresses("", &mut map);
 

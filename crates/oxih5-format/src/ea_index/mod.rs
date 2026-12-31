@@ -32,7 +32,7 @@
 
 mod blocks;
 mod elements;
-mod header;
+pub(crate) mod header;
 
 #[cfg(test)]
 mod tests;
@@ -43,7 +43,8 @@ use oxih5_core::OxiH5Error;
 pub use elements::EaGeometry;
 
 use blocks::{collect_element_runs, parse_index_block};
-use elements::{decode_element, ElementLocator};
+use elements::decode_element;
+pub(crate) use elements::ElementLocator;
 use header::{EaHeader, UNDEF_ADDR};
 
 /// Parse the extensible-array chunk index rooted at `header_address`.

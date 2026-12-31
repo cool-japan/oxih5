@@ -209,6 +209,7 @@ mod tests_2 {
             SliceElemConfig {
                 elem_size: 1,
                 fill_value: None,
+                max_read_bytes: None,
             },
             no_filter,
         )
@@ -245,6 +246,7 @@ mod tests_2 {
             SliceElemConfig {
                 elem_size: 1,
                 fill_value: None,
+                max_read_bytes: None,
             },
             no_filter,
         )
@@ -269,6 +271,7 @@ mod tests_2 {
             SliceElemConfig {
                 elem_size: 1,
                 fill_value: None,
+                max_read_bytes: None,
             },
             no_filter,
         )
@@ -293,6 +296,7 @@ mod tests_2 {
             SliceElemConfig {
                 elem_size: 1,
                 fill_value: None,
+                max_read_bytes: None,
             },
             no_filter,
         );
@@ -621,6 +625,7 @@ mod tests_2 {
             SliceElemConfig {
                 elem_size: 1,
                 fill_value: Some(&fill),
+                max_read_bytes: None,
             },
             no_filter,
         )
@@ -647,7 +652,7 @@ mod tests_2 {
             &[2u64], // chunk_dims
             &[6u64], // dataset_dims
             1,
-            Some(&fill),
+            fill.repeat(6),
             no_filter,
         )
         .expect("assemble_with_fill failed");

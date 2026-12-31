@@ -11,8 +11,10 @@
 //! the allocate pass and the write pass cannot disagree; [`write_oh`] also
 //! re-checks every message against it as it advances.
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
+use super::dense::DenseAddrs;
 use super::elem::{
     compact_layout_data, fill_value_bytes, write_datatype_body, ElemType, ResolvedAttr,
 };
@@ -22,7 +24,7 @@ use super::format::{
 use super::link::{self, LinkInfo, LinkMsg, GROUP_INFO_BODY};
 use super::pipeline;
 use super::plan::LinkStorage;
-use super::tree::{DatasetDesc, Filter};
+use super::tree::{DatasetDesc, Filter, MaxShape};
 use super::{check_size, narrow, pad8};
 
 /// Size of the v1 object-header prefix.
@@ -39,6 +41,9 @@ const LAYOUT_CHUNKED_PREFIX: usize = 11;
 /// Fixed part of a v3 compact data layout message, before the inline data:
 /// version, layout class, and a 16-bit inline-size field.
 const LAYOUT_COMPACT_PREFIX: usize = 4;
+/// Size of a v4 virtual data layout message: version, layout class, and the
+/// global heap ID, an 8-byte address and a 4-byte index.
+const LAYOUT_VIRTUAL_BODY: usize = 14;
 /// Fixed part of a v1 dataspace message body, before the dimension vectors.
 const DATASPACE_PREFIX: usize = 8;
 
@@ -74,10 +79,10 @@ pub(super) struct OhAddrs {
     pub(super) heap: u64,
     /// Raw data address for a contiguous dataset.
     pub(super) data: u64,
-    /// Fractal heap holding a dense group's links, or `u64::MAX`.
-    pub(super) fractal_heap: u64,
-    /// Version-2 B-tree indexing a dense group's links by name, or `u64::MAX`.
-    pub(super) name_index: u64,
+    /// Global heap collection and object with the sources of a virtual dataset.
+    pub(super) mapping: (u64, u32),
+    /// Where a dense group's links are.
+    pub(super) links: DenseAddrs,
 }
 
 /// One message of a v1 object header.
@@ -102,8 +107,8 @@ pub(super) enum OhMsg<'a> {
     Dataspace {
         /// Current extent of each dimension.
         dims: &'a [usize],
-        /// When set, dimension 0 has an unlimited maximum extent.
-        unlimited_dim0: bool,
+        /// Largest extent of each dimension.
+        max_shape: &'a MaxShape,
     },
     /// 0x0003 — datatype.
     Datatype(ElemType),
@@ -139,13 +144,15 @@ pub(super) enum OhMsg<'a> {
         /// The raw little-endian data, stored inline; at most 64 KiB.
         data: &'a [u8],
     },
-    /// 0x000B — filter pipeline, one to three of shuffle / deflate / fletcher32.
+    /// 0x0008 — virtual data layout: where the list of sources is.
+    LayoutVirtual,
+    /// 0x000B — filter pipeline.
     FilterPipeline {
-        /// Which filters the dataset's chunks pass through, in choice form; the
-        /// canonical on-disk order is applied by [`pipeline`].
-        filter: Filter,
-        /// Element size in bytes, the shuffle filter's client-data value.
-        elem_size: usize,
+        /// The dataset, whose choice of filters [`pipeline`] puts in order and
+        /// whose datatype and fill value some of them record.
+        ds: &'a DatasetDesc,
+        /// Chunk dimensions, the element size last.
+        chunk_dims: &'a [u32],
     },
     /// 0x000C — attribute, v1.
     Attr(&'a ResolvedAttr<'a>),
@@ -161,7 +168,7 @@ pub(super) enum OhMsg<'a> {
 
 impl OhMsg<'_> {
     /// On-disk message type code.
-    fn msg_type(&self) -> u16 {
+    pub(super) fn msg_type(&self) -> u16 {
         match self {
             OhMsg::SymbolTable => 0x0011,
             OhMsg::LinkInfo(_) => 0x0002,
@@ -172,14 +179,15 @@ impl OhMsg<'_> {
             OhMsg::FillValue { .. } => 0x0005,
             OhMsg::LayoutContiguous { .. }
             | OhMsg::LayoutChunked { .. }
-            | OhMsg::LayoutCompact { .. } => 0x0008,
+            | OhMsg::LayoutCompact { .. }
+            | OhMsg::LayoutVirtual => 0x0008,
             OhMsg::FilterPipeline { .. } => 0x000B,
             OhMsg::Attr(_) => 0x000C,
         }
     }
 
     /// Message header flags byte.
-    fn flags(&self) -> u8 {
+    pub(super) fn flags(&self) -> u8 {
         match self {
             // Datatype, fill value and filter pipeline are marked constant:
             // they may not be modified in place by a subsequent writer, which
@@ -198,7 +206,7 @@ impl OhMsg<'_> {
     }
 
     /// Human-readable name, used only in size-contract diagnostics.
-    fn what(&self) -> &'static str {
+    pub(super) fn what(&self) -> &'static str {
         match self {
             OhMsg::SymbolTable => "symbol table message",
             OhMsg::LinkInfo(_) => "link info message",
@@ -210,6 +218,7 @@ impl OhMsg<'_> {
             OhMsg::LayoutContiguous { .. } => "contiguous layout message",
             OhMsg::LayoutChunked { .. } => "chunked layout message",
             OhMsg::LayoutCompact { .. } => "compact layout message",
+            OhMsg::LayoutVirtual => "virtual layout message",
             OhMsg::FilterPipeline { .. } => "filter pipeline message",
             OhMsg::Attr(_) => "attribute message",
         }
@@ -220,7 +229,7 @@ impl OhMsg<'_> {
     /// # Errors
     ///
     /// Returns `OxiH5Error::Format` if a link's name is too long to be counted.
-    fn body_size(&self) -> Result<usize, OxiH5Error> {
+    pub(super) fn body_size(&self) -> Result<usize, OxiH5Error> {
         Ok(match self {
             OhMsg::SymbolTable => SYMBOL_TABLE_BODY,
             OhMsg::LinkInfo(info) => info.body_size(),
@@ -236,7 +245,10 @@ impl OhMsg<'_> {
             OhMsg::LayoutContiguous { .. } => LAYOUT_CONTIGUOUS_BODY,
             OhMsg::LayoutChunked { chunk_dims } => LAYOUT_CHUNKED_PREFIX + chunk_dims.len() * 4,
             OhMsg::LayoutCompact { data } => LAYOUT_COMPACT_PREFIX + data.len(),
-            OhMsg::FilterPipeline { filter, .. } => pipeline::body_size(filter),
+            OhMsg::LayoutVirtual => LAYOUT_VIRTUAL_BODY,
+            OhMsg::FilterPipeline { ds, chunk_dims } => {
+                pipeline::body_size(&pipeline::resolve_dims(ds, chunk_dims)?)
+            }
             OhMsg::Attr(attr) => attr.body_size(),
         })
     }
@@ -255,9 +267,9 @@ impl OhMsg<'_> {
     /// # Errors
     ///
     /// Returns `OxiH5Error::Format` if a field overflows its on-disk width.
-    fn write_body(
+    pub(super) fn write_body(
         &self,
-        buf: &mut [u8],
+        buf: &mut dyn Buf,
         start: usize,
         addrs: &OhAddrs,
     ) -> Result<usize, OxiH5Error> {
@@ -269,9 +281,7 @@ impl OhMsg<'_> {
                 Ok(SYMBOL_TABLE_BODY)
             }
 
-            OhMsg::LinkInfo(info) => {
-                Ok(info.write_body(buf, start, addrs.fractal_heap, addrs.name_index))
-            }
+            OhMsg::LinkInfo(info) => Ok(info.write_body(buf, start, addrs.links)),
 
             OhMsg::GroupInfo => Ok(link::write_group_info_body(buf, start)),
 
@@ -282,10 +292,7 @@ impl OhMsg<'_> {
                 Ok(body.len())
             }
 
-            OhMsg::Dataspace {
-                dims,
-                unlimited_dim0,
-            } => {
+            OhMsg::Dataspace { dims, max_shape } => {
                 let body = self.body_size()?;
                 fill_zero(buf, start, body);
                 buf[start] = 0x01; // version = 1
@@ -294,11 +301,7 @@ impl OhMsg<'_> {
                 let max_base = start + DATASPACE_PREFIX + dims.len() * 8;
                 for (i, &dim) in dims.iter().enumerate() {
                     write_u64_le(buf, start + DATASPACE_PREFIX + i * 8, dim as u64);
-                    let max_dim = if *unlimited_dim0 && i == 0 {
-                        u64::MAX
-                    } else {
-                        dim as u64
-                    };
+                    let max_dim = max_shape.of(i, dim).map_or(u64::MAX, |max| max as u64);
                     write_u64_le(buf, max_base + i * 8, max_dim);
                 }
                 Ok(body)
@@ -369,8 +372,18 @@ impl OhMsg<'_> {
                 Ok(body)
             }
 
-            OhMsg::FilterPipeline { filter, elem_size } => {
-                Ok(pipeline::write_body(buf, start, filter, *elem_size))
+            OhMsg::LayoutVirtual => {
+                let (heap, object) = addrs.mapping;
+                buf[start] = 0x04; // version = 4, the first with virtual datasets
+                buf[start + 1] = 0x03; // class = 3 (virtual)
+                write_u64_le(buf, start + 2, heap);
+                write_u32_le(buf, start + 10, object);
+                Ok(LAYOUT_VIRTUAL_BODY)
+            }
+
+            OhMsg::FilterPipeline { ds, chunk_dims } => {
+                let filters = pipeline::resolve_dims(ds, chunk_dims)?;
+                Ok(pipeline::write_body(buf, start, &filters))
             }
 
             OhMsg::Attr(attr) => attr.write_body(buf, start),
@@ -406,7 +419,7 @@ pub(super) fn oh_size(msgs: &[OhMsg<'_>]) -> Result<usize, OxiH5Error> {
 /// any message writes a different number of bytes than [`OhMsg::body_size`]
 /// reserved for it.
 pub(super) fn write_oh(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     addr: usize,
     msgs: &[OhMsg<'_>],
     addrs: &OhAddrs,
@@ -541,7 +554,7 @@ pub(super) fn dataset_oh_msgs<'a>(
     let mut msgs = Vec::with_capacity(5 + attrs.len());
     msgs.push(OhMsg::Dataspace {
         dims: &ds.shape,
-        unlimited_dim0: ds.unlimited_dim0(),
+        max_shape: ds.max_shape(),
     });
     // A structured datatype (compound, array, opaque, bitfield, vlen sequence)
     // was encoded when the dataset was declared and is emitted verbatim; every
@@ -556,23 +569,21 @@ pub(super) fn dataset_oh_msgs<'a>(
     // is what turns `set_fill_value_*` into the defined fill-value message the
     // reader and h5py honour.
     msgs.push(OhMsg::FillValue {
-        incremental: is_chunked,
+        incremental: is_chunked || ds.virtual_mapping().is_some(),
         value: fill_value_bytes(&ds.attrs),
     });
     // A stored filter always carries at least one active stage (the `set_*`
     // entry points never store an empty one), so an empty pipeline message is
     // never emitted.
-    if let Some(filter) = ds.filter.filter(Filter::is_active) {
-        msgs.push(OhMsg::FilterPipeline {
-            filter,
-            elem_size: ds.elem_size(),
-        });
+    if ds.filter.as_ref().is_some_and(Filter::is_active) {
+        msgs.push(OhMsg::FilterPipeline { ds, chunk_dims });
     }
     // A compact request wins over the default contiguous layout: the data was
     // moved onto the attribute list as a sentinel, so it is inlined here and no
     // separate data area is reserved.  Compact and chunked are mutually
     // exclusive (`set_compact` refuses a chunked dataset).
     msgs.push(match (compact_layout_data(&ds.attrs), is_chunked) {
+        _ if ds.virtual_mapping().is_some() => OhMsg::LayoutVirtual,
         (Some(data), _) => OhMsg::LayoutCompact { data },
         (None, true) => OhMsg::LayoutChunked { chunk_dims },
         (None, false) => OhMsg::LayoutContiguous {
@@ -664,7 +675,7 @@ mod tests {
             let dims = vec![2usize; ndims];
             let msg = OhMsg::Dataspace {
                 dims: &dims,
-                unlimited_dim0: false,
+                max_shape: &MaxShape::Fixed,
             };
             assert_eq!(msg.body_size().expect("size"), 8 + ndims * 16);
         }
@@ -770,7 +781,7 @@ mod tests {
         let dims = [3usize, 4];
         let msgs = [OhMsg::Dataspace {
             dims: &dims,
-            unlimited_dim0: true,
+            max_shape: &MaxShape::UnlimitedDim0,
         }];
         let total = oh_size(&msgs).expect("size");
         let mut buf = vec![0u8; total];

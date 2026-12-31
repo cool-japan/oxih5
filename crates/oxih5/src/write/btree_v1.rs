@@ -52,6 +52,7 @@
 //! empty string — smaller than every legal link name, since the writer rejects
 //! an empty name.
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
 use super::format::{self, fill_zero, write_u16_le, write_u64_le, SnodEntry};
@@ -79,12 +80,9 @@ pub(super) const STE_SIZE: usize = 40;
 /// Size of the SNOD prefix that precedes the entries.
 pub(super) const SNOD_PREFIX: usize = 8;
 
-/// Fixed on-disk size of every symbol table node in the file.
-///
-/// libhdf5 computes this same value from `leaf_node_K` alone, so it must not
-/// vary between the root group and a sub-group — `leaf_node_K` is one
-/// per-file field.
-pub(super) const SNOD_SIZE: usize = SNOD_PREFIX + SNOD_MAX_ENTRIES * STE_SIZE;
+/// On-disk size of a symbol table node in a new file.
+#[cfg(test)]
+pub(super) const SNOD_SIZE: usize = NodeWidths::DEFAULT.snod_size();
 
 /// Superblock `internal_node_K`: half the child capacity of a B-tree node.
 ///
@@ -104,12 +102,53 @@ const KEY_SIZE: usize = 8;
 /// Size of one B-tree v1 child pointer.
 const CHILD_SIZE: usize = 8;
 
-/// Fixed on-disk size of every group B-tree node in the file.
+/// On-disk size of a group B-tree node in a new file.
+#[cfg(test)]
+pub(super) const GROUP_NODE_SIZE: usize = NodeWidths::DEFAULT.group_node_size();
+
+/// How many entries the nodes of a file's version 1 B-trees and symbol tables
+/// have room for.
 ///
-/// A node stores `n` children interleaved with `n + 1` keys, so a node written
-/// at full width is `prefix + key[0] + 2K * (child + key)`.
-pub(super) const GROUP_NODE_SIZE: usize =
-    NODE_PREFIX + KEY_SIZE + GROUP_NODE_MAX_CHILDREN * (CHILD_SIZE + KEY_SIZE);
+/// One set per file, from its superblock, because libhdf5 computes from it how
+/// many bytes of a node to read. What is added to an existing file has to use
+/// the numbers of that file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeWidths {
+    /// Entries of a symbol table node.
+    pub(crate) snod: usize,
+    /// Children of a group B-tree node.
+    pub(crate) group: usize,
+    /// Children of a chunk B-tree node.
+    pub(crate) chunk: usize,
+}
+
+impl NodeWidths {
+    /// Those of a new file.
+    pub(crate) const DEFAULT: Self = Self {
+        snod: SNOD_MAX_ENTRIES,
+        group: GROUP_NODE_MAX_CHILDREN,
+        chunk: super::chunked::CHUNK_NODE_MAX_CHILDREN,
+    };
+
+    /// On-disk size of every symbol table node.
+    pub(super) const fn snod_size(self) -> usize {
+        SNOD_PREFIX + self.snod * STE_SIZE
+    }
+
+    /// On-disk size of every group B-tree node.
+    ///
+    /// A node stores `n` children interleaved with `n + 1` keys, and is written
+    /// at full width.
+    const fn group_node_size(self) -> usize {
+        NODE_PREFIX + KEY_SIZE + self.group * (CHILD_SIZE + KEY_SIZE)
+    }
+}
+
+impl Default for NodeWidths {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// HDF5's "this address is undefined" sentinel.
 const UNDEFINED_ADDR: u64 = u64::MAX;
@@ -117,11 +156,11 @@ const UNDEFINED_ADDR: u64 = u64::MAX;
 /// Deepest symbol table B-tree the writer will build.
 ///
 /// Purely structural insurance: [`MAX_GROUP_LINKS`] caps a group well before
-/// this can bite.  oxih5's own reader gives up at depth 64, and libhdf5 has no
-/// fixed limit, so 8 is a conservative ceiling that keeps
-/// [`SymTable::write`]'s bottom-up loop finite even if the recurrence below
-/// were ever changed.
-const MAX_LEVELS: usize = 8;
+/// this can bite, even in a file whose nodes have two children.  oxih5's own
+/// reader gives up at depth 64, and libhdf5 has no fixed limit, so 32 is a
+/// conservative ceiling that keeps [`SymTable::write`]'s bottom-up loop finite
+/// even if the recurrence below were ever changed.
+const MAX_LEVELS: usize = 32;
 
 /// Largest number of links the writer will place in a single group.
 ///
@@ -146,10 +185,10 @@ pub(super) const MAX_GROUP_LINKS: usize = 1 << 24;
 ///
 /// Returns `OxiH5Error::Format` if the tree would need more than
 /// [`MAX_LEVELS`] levels.
-pub(super) fn plan_levels(n_snods: usize) -> Result<Vec<usize>, OxiH5Error> {
+pub(super) fn plan_levels(n_snods: usize, node_children: usize) -> Result<Vec<usize>, OxiH5Error> {
     // A group with no links still gets one (empty) SNOD, so there is always at
     // least one level-0 node to point at it.
-    let mut nodes = n_snods.max(1).div_ceil(GROUP_NODE_MAX_CHILDREN);
+    let mut nodes = n_snods.max(1).div_ceil(node_children);
     let mut levels = vec![nodes];
     while nodes > 1 {
         if levels.len() >= MAX_LEVELS {
@@ -158,7 +197,7 @@ pub(super) fn plan_levels(n_snods: usize) -> Result<Vec<usize>, OxiH5Error> {
                  {MAX_LEVELS} levels"
             )));
         }
-        nodes = nodes.div_ceil(GROUP_NODE_MAX_CHILDREN);
+        nodes = nodes.div_ceil(node_children);
         levels.push(nodes);
     }
     Ok(levels)
@@ -175,6 +214,8 @@ pub(super) fn plan_levels(n_snods: usize) -> Result<Vec<usize>, OxiH5Error> {
 /// addresses by [`SymTable::assign`], then emitted by [`SymTable::write`].
 #[derive(Debug)]
 pub(super) struct SymTable {
+    /// How wide the nodes are.
+    widths: NodeWidths,
     /// Number of links, i.e. of symbol table entries.
     n_links: usize,
     /// Number of SNODs; at least one, even for an empty group.
@@ -185,7 +226,7 @@ pub(super) struct SymTable {
     level_addr: Vec<usize>,
     /// Address of the tree's root node.
     root_addr: usize,
-    /// Address of the first SNOD; the rest follow at [`SNOD_SIZE`] stride.
+    /// Address of the first SNOD; the rest follow without gaps.
     snod_base: usize,
 }
 
@@ -201,15 +242,16 @@ impl SymTable {
     ///
     /// Returns `OxiH5Error::Format` if `n_links` exceeds [`MAX_GROUP_LINKS`],
     /// or if the resulting tree would be deeper than [`MAX_LEVELS`].
-    pub(super) fn plan(n_links: usize) -> Result<Self, OxiH5Error> {
+    pub(super) fn plan(n_links: usize, widths: NodeWidths) -> Result<Self, OxiH5Error> {
         if n_links > MAX_GROUP_LINKS {
             return Err(OxiH5Error::Format(format!(
                 "group holds {n_links} links, over the writer's limit of {MAX_GROUP_LINKS}"
             )));
         }
-        let n_snods = n_links.div_ceil(SNOD_MAX_ENTRIES).max(1);
-        let levels = plan_levels(n_snods)?;
+        let n_snods = n_links.div_ceil(widths.snod).max(1);
+        let levels = plan_levels(n_snods, widths.group)?;
         Ok(Self {
+            widths,
             n_links,
             n_snods,
             level_addr: vec![0; levels.len()],
@@ -221,12 +263,12 @@ impl SymTable {
 
     /// Total bytes the group's B-tree nodes occupy.
     pub(super) fn btree_bytes(&self) -> usize {
-        self.levels.iter().sum::<usize>() * GROUP_NODE_SIZE
+        self.levels.iter().sum::<usize>() * self.widths.group_node_size()
     }
 
     /// Total bytes the group's symbol table nodes occupy.
     pub(super) fn snod_bytes(&self) -> usize {
-        self.n_snods * SNOD_SIZE
+        self.n_snods * self.widths.snod_size()
     }
 
     /// Place the planned nodes: B-tree levels from `btree_base`, level 0 first,
@@ -235,7 +277,7 @@ impl SymTable {
         let mut addr = btree_base;
         for (slot, &count) in self.level_addr.iter_mut().zip(self.levels.iter()) {
             *slot = addr;
-            addr += count * GROUP_NODE_SIZE;
+            addr += count * self.widths.group_node_size();
         }
         // The deepest level is the single root node; `plan_levels` guarantees
         // at least one level, so the last address is always the root's.
@@ -259,7 +301,11 @@ impl SymTable {
     ///
     /// Returns `OxiH5Error::Format` if `entries` does not match the planned
     /// link count, or if a node field overflows its on-disk width.
-    pub(super) fn write(&self, buf: &mut [u8], entries: &[SnodEntry]) -> Result<usize, OxiH5Error> {
+    pub(super) fn write(
+        &self,
+        buf: &mut dyn Buf,
+        entries: &[SnodEntry],
+    ) -> Result<usize, OxiH5Error> {
         if entries.len() != self.n_links {
             return Err(OxiH5Error::Format(format!(
                 "internal writer error: symbol table planned for {} links but got {}",
@@ -269,7 +315,7 @@ impl SymTable {
         }
 
         // An empty group still owns one SNOD, so that its B-tree has a child.
-        let mut chunks: Vec<&[SnodEntry]> = entries.chunks(SNOD_MAX_ENTRIES).collect();
+        let mut chunks: Vec<&[SnodEntry]> = entries.chunks(self.widths.snod).collect();
         if chunks.is_empty() {
             chunks.push(&[]);
         }
@@ -278,8 +324,8 @@ impl SymTable {
         let mut child_addrs: Vec<u64> = Vec::with_capacity(self.n_snods);
         let mut child_keys: Vec<u64> = Vec::with_capacity(self.n_snods);
         for (i, chunk) in chunks.iter().enumerate() {
-            let addr = self.snod_base + i * SNOD_SIZE;
-            wrote += format::write_snod(buf, addr, chunk)?;
+            let addr = self.snod_base + i * self.widths.snod_size();
+            wrote += format::write_snod(buf, addr, self.widths, chunk)?;
             child_addrs.push(addr as u64);
             // The key that closes a child is the greatest name under it, and
             // the entries are sorted, so that is the last one.  An empty SNOD
@@ -300,34 +346,36 @@ impl SymTable {
     /// on-disk width.
     fn write_levels(
         &self,
-        buf: &mut [u8],
+        buf: &mut dyn Buf,
         mut child_addrs: Vec<u64>,
         mut child_keys: Vec<u64>,
     ) -> Result<usize, OxiH5Error> {
+        let capacity = self.widths.group;
+        let node_size = self.widths.group_node_size();
         let mut wrote = 0usize;
         for (level, &base) in self.level_addr.iter().enumerate() {
-            let n_nodes = child_addrs.len().div_ceil(GROUP_NODE_MAX_CHILDREN);
+            let n_nodes = child_addrs.len().div_ceil(capacity);
             let mut next_addrs = Vec::with_capacity(n_nodes);
             let mut next_keys = Vec::with_capacity(n_nodes);
 
-            let addr_chunks = child_addrs.chunks(GROUP_NODE_MAX_CHILDREN);
-            let key_chunks = child_keys.chunks(GROUP_NODE_MAX_CHILDREN);
+            let addr_chunks = child_addrs.chunks(capacity);
+            let key_chunks = child_keys.chunks(capacity);
             for (i, (addrs, keys)) in addr_chunks.zip(key_chunks).enumerate() {
-                let addr = base + i * GROUP_NODE_SIZE;
+                let addr = base + i * node_size;
                 // Siblings are linked within a level only; the ends are
                 // undefined.  oxih5's reader ignores both, but libhdf5 walks
                 // them for range operations.
                 let left = if i == 0 {
                     UNDEFINED_ADDR
                 } else {
-                    (addr - GROUP_NODE_SIZE) as u64
+                    (addr - node_size) as u64
                 };
                 let right = if i + 1 == n_nodes {
                     UNDEFINED_ADDR
                 } else {
-                    (addr + GROUP_NODE_SIZE) as u64
+                    (addr + node_size) as u64
                 };
-                wrote += write_node(buf, addr, level, left, right, addrs, keys)?;
+                wrote += write_node(buf, addr, self.widths, level, left, right, addrs, keys)?;
                 next_addrs.push(addr as u64);
                 // A node closes where its rightmost child closes.
                 next_keys.push(keys.last().copied().unwrap_or(0));
@@ -341,7 +389,7 @@ impl SymTable {
 }
 
 /// Write one group B-tree node at `addr`; returns bytes written, always
-/// [`GROUP_NODE_SIZE`].
+/// that of a full node.
 ///
 /// The node is emitted at its full width with the slots past `entries_used`
 /// zero-filled, because libhdf5 reads a fixed-size image — see the module docs.
@@ -349,27 +397,30 @@ impl SymTable {
 /// # Errors
 ///
 /// Returns `OxiH5Error::Format` if `children` overruns
-/// [`GROUP_NODE_MAX_CHILDREN`], or if the level or child count does not fit its
+/// the node, or if the level or child count does not fit its
 /// on-disk field.
+#[allow(clippy::too_many_arguments)]
 fn write_node(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     addr: usize,
+    widths: NodeWidths,
     level: usize,
     left_sibling: u64,
     right_sibling: u64,
     children: &[u64],
     keys: &[u64],
 ) -> Result<usize, OxiH5Error> {
-    if children.len() > GROUP_NODE_MAX_CHILDREN || children.len() != keys.len() {
+    let capacity = widths.group;
+    if children.len() > capacity || children.len() != keys.len() {
         return Err(OxiH5Error::Format(format!(
             "internal writer error: B-tree node with {} children and {} keys, \
-             capacity {GROUP_NODE_MAX_CHILDREN}",
+             capacity {capacity}",
             children.len(),
             keys.len()
         )));
     }
 
-    fill_zero(buf, addr, GROUP_NODE_SIZE);
+    fill_zero(buf, addr, widths.group_node_size());
     buf[addr..addr + 4].copy_from_slice(b"TREE");
     buf[addr + 4] = 0x00; // node type = 0 (group)
     buf[addr + 5] = narrow::<u8>("B-tree node level", level)?;
@@ -391,7 +442,7 @@ fn write_node(
         write_u64_le(buf, slot + CHILD_SIZE, key);
     }
 
-    Ok(GROUP_NODE_SIZE)
+    Ok(widths.group_node_size())
 }
 
 /// Byte-level inspection of a built file image.
@@ -495,52 +546,65 @@ mod tests {
     #[test]
     fn levels_stay_flat_until_the_root_would_overflow() {
         // One level while the SNODs fit one node's worth of children.
-        assert_eq!(plan_levels(0).expect("0"), vec![1]);
-        assert_eq!(plan_levels(1).expect("1"), vec![1]);
-        assert_eq!(plan_levels(32).expect("32"), vec![1]);
+        assert_eq!(plan_levels(0, GROUP_NODE_MAX_CHILDREN).expect("0"), vec![1]);
+        assert_eq!(plan_levels(1, GROUP_NODE_MAX_CHILDREN).expect("1"), vec![1]);
+        assert_eq!(
+            plan_levels(32, GROUP_NODE_MAX_CHILDREN).expect("32"),
+            vec![1]
+        );
         // The 33rd SNOD forces a parent.
-        assert_eq!(plan_levels(33).expect("33"), vec![2, 1]);
-        assert_eq!(plan_levels(1024).expect("1024"), vec![32, 1]);
-        assert_eq!(plan_levels(1025).expect("1025"), vec![33, 2, 1]);
+        assert_eq!(
+            plan_levels(33, GROUP_NODE_MAX_CHILDREN).expect("33"),
+            vec![2, 1]
+        );
+        assert_eq!(
+            plan_levels(1024, GROUP_NODE_MAX_CHILDREN).expect("1024"),
+            vec![32, 1]
+        );
+        assert_eq!(
+            plan_levels(1025, GROUP_NODE_MAX_CHILDREN).expect("1025"),
+            vec![33, 2, 1]
+        );
     }
 
     /// Level `L` addresses `8 * 32^L` links: 256, 8 192, 262 144.
     #[test]
     fn level_capacity_follows_the_documented_progression() {
         for (links, want_levels) in [(256usize, 1usize), (8192, 2), (262_144, 3)] {
-            let table = SymTable::plan(links).expect("plan");
+            let table = SymTable::plan(links, NodeWidths::DEFAULT).expect("plan");
             assert_eq!(
                 table.levels.len(),
                 want_levels,
                 "{links} links should need {want_levels} level(s)"
             );
             // One more link tips it into the next level.
-            let table = SymTable::plan(links + 1).expect("plan");
+            let table = SymTable::plan(links + 1, NodeWidths::DEFAULT).expect("plan");
             assert_eq!(table.levels.len(), want_levels + 1, "{links} + 1 links");
         }
     }
 
     #[test]
     fn too_many_links_is_a_typed_error_not_an_allocation() {
-        let err = SymTable::plan(MAX_GROUP_LINKS + 1).expect_err("must refuse");
+        let err =
+            SymTable::plan(MAX_GROUP_LINKS + 1, NodeWidths::DEFAULT).expect_err("must refuse");
         assert!(
             format!("{err}").contains("over the writer's limit"),
             "{err}"
         );
-        assert!(SymTable::plan(MAX_GROUP_LINKS).is_ok());
+        assert!(SymTable::plan(MAX_GROUP_LINKS, NodeWidths::DEFAULT).is_ok());
     }
 
     #[test]
     fn absurd_node_counts_hit_the_depth_cap() {
-        let err = plan_levels(usize::MAX).expect_err("must refuse");
-        assert!(format!("{err}").contains("exceed 8 levels"), "{err}");
+        let err = plan_levels(usize::MAX, 2).expect_err("must refuse");
+        assert!(format!("{err}").contains("exceed 32 levels"), "{err}");
     }
 
     /// Sizes are final before addresses are known — that is what lets pass one
     /// reserve space in the same sweep that plans the tree.
     #[test]
     fn sizes_are_known_before_addresses_are_assigned() {
-        let mut table = SymTable::plan(9).expect("plan");
+        let mut table = SymTable::plan(9, NodeWidths::DEFAULT).expect("plan");
         assert_eq!(table.snod_bytes(), 2 * SNOD_SIZE);
         assert_eq!(table.btree_bytes(), GROUP_NODE_SIZE);
         table.assign(1000, 2000);
@@ -551,7 +615,7 @@ mod tests {
 
     #[test]
     fn levels_are_placed_bottom_up_with_the_root_last() {
-        let mut table = SymTable::plan(8 * 33).expect("plan");
+        let mut table = SymTable::plan(8 * 33, NodeWidths::DEFAULT).expect("plan");
         assert_eq!(table.levels, vec![2, 1]);
         table.assign(1000, 9000);
         assert_eq!(table.level_addr, vec![1000, 1000 + 2 * GROUP_NODE_SIZE]);
@@ -563,7 +627,7 @@ mod tests {
     /// large enough to hold the whole thing, returning the buffer and the
     /// table.  Heap offsets are `8 * (i + 1)`, i.e. already ascending.
     fn emit(n: usize) -> (Vec<u8>, SymTable) {
-        let mut table = SymTable::plan(n).expect("plan");
+        let mut table = SymTable::plan(n, NodeWidths::DEFAULT).expect("plan");
         table.assign(0, table.btree_bytes());
         let entries: Vec<SnodEntry> = (0..n)
             .map(|i| SnodEntry {
@@ -674,7 +738,7 @@ mod tests {
 
     #[test]
     fn write_rejects_an_entry_count_it_was_not_planned_for() {
-        let mut table = SymTable::plan(2).expect("plan");
+        let mut table = SymTable::plan(2, NodeWidths::DEFAULT).expect("plan");
         table.assign(0, GROUP_NODE_SIZE);
         let mut buf = vec![0u8; GROUP_NODE_SIZE + SNOD_SIZE];
         let err = table.write(&mut buf, &[]).expect_err("must reject");

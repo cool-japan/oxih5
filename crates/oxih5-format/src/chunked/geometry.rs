@@ -16,14 +16,16 @@ pub(crate) fn read_chunk_bytes<'a>(
 ) -> Result<&'a [u8], OxiH5Error> {
     let addr = rec.address as usize;
     let size = rec.size as usize;
-    file_data.get(addr..addr + size).ok_or_else(|| {
-        OxiH5Error::Format(format!(
-            "chunk at {:#x} size {} extends beyond file ({} bytes)",
-            addr,
-            size,
-            file_data.len(),
-        ))
-    })
+    file_data
+        .get(addr..addr.saturating_add(size))
+        .ok_or_else(|| {
+            OxiH5Error::Format(format!(
+                "chunk at {:#x} size {} extends beyond file ({} bytes)",
+                addr,
+                size,
+                file_data.len(),
+            ))
+        })
 }
 
 /// Apply the filter pipeline (or identity) to raw chunk bytes.
@@ -76,7 +78,7 @@ pub(crate) fn scatter_chunk(
         let mut in_bounds = true;
 
         for d in 0..ndims {
-            let dataset_coord = origin[d] + chunk_coords[d];
+            let dataset_coord = origin[d].saturating_add(chunk_coords[d]);
             if dataset_coord >= dataset_dims[d] {
                 in_bounds = false;
                 break;
@@ -125,7 +127,7 @@ pub(crate) fn scatter_chunk_slice(
     // Overlap between chunk and requested hyperslab.
     let ovl_start: Vec<u64> = (0..ndims).map(|d| ranges[d].start.max(origin[d])).collect();
     let ovl_end: Vec<u64> = (0..ndims)
-        .map(|d| ranges[d].end.min(origin[d] + chunk_dims[d]))
+        .map(|d| ranges[d].end.min(origin[d].saturating_add(chunk_dims[d])))
         .collect();
 
     if (0..ndims).any(|d| ovl_start[d] >= ovl_end[d]) {
@@ -171,6 +173,9 @@ pub(crate) fn scatter_chunk_slice(
 ///
 /// stride\[d\] = product of dims\[d+1..N\], so that
 /// `flat_index = sum_d(coord[d] * stride[d])`.
+///
+/// Saturates instead of overflowing.  That can only happen for a shape with no
+/// buffer behind it, since [`crate::limits::byte_len`] rejects the others.
 pub(crate) fn row_major_strides(dims: &[u64]) -> Vec<usize> {
     let n = dims.len();
     let mut strides = vec![1usize; n];
@@ -178,7 +183,7 @@ pub(crate) fn row_major_strides(dims: &[u64]) -> Vec<usize> {
         return strides;
     }
     for d in (0..n - 1).rev() {
-        strides[d] = strides[d + 1] * dims[d + 1] as usize;
+        strides[d] = strides[d + 1].saturating_mul(dims[d + 1] as usize);
     }
     strides
 }

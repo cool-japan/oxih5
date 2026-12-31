@@ -165,12 +165,21 @@ impl<'a> AttrView<'a> {
         }
     }
 
+    /// Decode this attribute, whatever its datatype.
+    ///
+    /// # Errors
+    ///
+    /// [`OxiH5Error::Format`] when the bytes do not fit the datatype.
+    pub fn values(&self) -> Result<Vec<values::Value>, OxiH5Error> {
+        values::decode_values(self.file_data, &self.attr.data, &self.attr.dtype)
+    }
+
     /// Decode this attribute as compound-type values.
     pub fn as_compound(&self) -> Result<Vec<values::Value>, OxiH5Error> {
         match &self.attr.dtype {
-            Dtype::Compound { fields } => {
+            Dtype::Compound { fields, size } => {
                 let n = self.n_elems();
-                values::decode_compound(self.file_data, &self.attr.data, fields, n, 0)
+                values::decode_compound(self.file_data, &self.attr.data, fields, n, *size)
             }
             _ => Err(OxiH5Error::TypeMismatch),
         }
@@ -195,7 +204,9 @@ impl<'a> AttrView<'a> {
         match &self.attr.dataspace {
             Dataspace::Scalar => 1,
             Dataspace::Null => 0,
-            Dataspace::Simple { dims, .. } => dims.iter().product::<u64>() as usize,
+            Dataspace::Simple { dims, .. } => {
+                oxih5_format::limits::byte_len(dims, 1).unwrap_or(usize::MAX)
+            }
         }
     }
 }
@@ -442,7 +453,7 @@ mod tests {
         data.extend_from_slice(&1.5f32.to_le_bytes());
         let attr = Attribute {
             name: "point".into(),
-            dtype: Dtype::Compound { fields },
+            dtype: Dtype::Compound { fields, size: 8 },
             dataspace: Dataspace::Scalar,
             data,
         };

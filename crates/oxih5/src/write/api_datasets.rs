@@ -11,7 +11,8 @@ use super::elem::{
     dtype_to_elem_type, AttrDesc, AttrKind, ElemType, NumType, COMPACT_LAYOUT_SENTINEL_NAME,
     FILL_VALUE_SENTINEL_NAME,
 };
-use super::tree::{dataset_mut, insertion_point, DatasetDesc, Storage};
+use super::refs::ValueRefs;
+use super::tree::{dataset_mut, insertion_point, DatasetDesc, MaxShape, Storage};
 use super::{checked_byte_len, narrow, pad8, FileWriter};
 
 impl FileWriter {
@@ -239,6 +240,7 @@ impl FileWriter {
             filter: None,
             vlen_strings: Some(values),
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(())
@@ -318,6 +320,7 @@ impl FileWriter {
             filter: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(())
@@ -379,7 +382,7 @@ impl FileWriter {
     /// shape product or its byte size overflows `usize`; if `data.len()` does not
     /// match `shape` × the element size; if `chunk_shape`
     /// holds a 0, the dataset has no dimensions at all, or the tiling needs
-    /// more than 2²⁴ chunks — the last three are reported by [`Self::build`],
+    /// a chunk of 4 GiB or more — the last three are reported by [`Self::build`],
     /// where the geometry is resolved; or for the same path conditions as
     /// [`Self::write_dataset_f32`].
     pub fn create_dataset_unlimited(
@@ -429,11 +432,12 @@ impl FileWriter {
                 // knows how.  Storing a completed copy here would be a second
                 // answer to the same question.
                 chunk_shape: chunk_shape.to_vec(),
-                unlimited_dim0: true,
+                max_shape: MaxShape::UnlimitedDim0,
             },
             filter: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(())
@@ -569,9 +573,17 @@ impl FileWriter {
             // below would pass on a coincidence: a one-byte fill would be
             // accepted for a twelve-byte record.  Refuse it outright.
             return Err(OxiH5Error::Format(format!(
-                "set_fill_value('{path}'): a structured datatype has no scalar fill value"
+                "set_fill_value('{path}'): a structured datatype has no scalar fill value; \
+                 give a WriteValue to set_fill_value"
             )));
         }
+        // The message holds the value in the dataset's byte order.
+        let (elem, le_bytes) = match ds.elem_type {
+            ElemType::BigEndian(num) if num.as_elem(ByteOrder::Little) == elem => {
+                (ds.elem_type, le_bytes.into_iter().rev().collect())
+            }
+            _ => (elem, le_bytes),
+        };
         if ds.elem_type != elem {
             return Err(OxiH5Error::Format(format!(
                 "set_fill_value('{path}'): a {elem:?} fill value does not match the \
@@ -638,6 +650,17 @@ impl FileWriter {
                 "set_compact('{path}'): a chunked dataset cannot use the compact layout"
             )));
         }
+        if ds.virtual_mapping().is_some() {
+            return Err(OxiH5Error::Format(format!(
+                "set_compact('{path}'): a virtual dataset has no data of its own"
+            )));
+        }
+        if ds.has_addresses() {
+            return Err(OxiH5Error::Format(format!(
+                "set_compact('{path}'): a dataset with references or variable-length values \
+                 cannot use the compact layout — its elements hold file addresses"
+            )));
+        }
         if ds.vlen_strings.is_some() || ds.vlen_seqs.is_some() {
             return Err(OxiH5Error::Format(format!(
                 "set_compact('{path}'): a variable-length dataset cannot use the compact \
@@ -666,7 +689,7 @@ impl FileWriter {
     }
 
     /// Place a contiguous dataset at `path`.
-    fn add_dataset(
+    pub(super) fn add_dataset(
         &mut self,
         path: &str,
         raw: Vec<u8>,
@@ -700,6 +723,7 @@ impl FileWriter {
             filter: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         });
         Ok(self)

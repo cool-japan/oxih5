@@ -20,8 +20,13 @@
 
 use oxih5_core::OxiH5Error;
 
+use std::collections::{HashMap, HashSet};
+
+use super::api_filters::{ScaleOffset, SzipCoding};
+use super::attr_storage::AttrStorage;
 use super::dtype::EncodedDtype;
 use super::elem::{AttrDesc, ElemType};
+use super::refs::ValueRefs;
 
 /// Deepest path the writer will accept, counted in components.
 ///
@@ -44,6 +49,7 @@ pub(super) const MAX_PATH_DEPTH: usize = 64;
 /// unlimited extent are now what they actually are: one choice with its
 /// parameters attached, and an unlimited dimension a *property* of chunked
 /// storage rather than a synonym for it.
+#[derive(Clone)]
 pub(crate) enum Storage {
     /// One unbroken run of raw bytes, addressed directly by the layout message.
     Contiguous,
@@ -55,20 +61,47 @@ pub(crate) enum Storage {
         /// [`super::chunked::chunk_shape_of`], which is the single definition of
         /// what a chunked dataset's tiles actually measure.
         chunk_shape: Vec<usize>,
-        /// Dimension 0 gets `max_dim[0] = u64::MAX` in the dataspace message.
-        unlimited_dim0: bool,
+        /// How far the dataset can grow, in the dataspace message.
+        max_shape: MaxShape,
     },
+    /// No data of its own, but a list of where it is.
+    Virtual {
+        /// The global heap object with that list.
+        mapping: Vec<u8>,
+        /// How far the dataset can grow, in the dataspace message.
+        max_shape: MaxShape,
+    },
+}
+
+/// Largest extent of each dimension of a dataset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MaxShape {
+    /// The current extents.
+    Fixed,
+    /// The current extents, but no limit for dimension 0.
+    UnlimitedDim0,
+    /// As [`super::FileWriter::set_max_shape`] was told; `None` is no limit.
+    Explicit(Vec<Option<usize>>),
+}
+
+impl MaxShape {
+    /// Largest extent of dimension `d`, now `extent`; `None` without a limit.
+    pub(crate) fn of(&self, d: usize, extent: usize) -> Option<usize> {
+        match self {
+            MaxShape::UnlimitedDim0 if d == 0 => None,
+            MaxShape::Explicit(max) => max.get(d).copied().unwrap_or(Some(extent)),
+            _ => Some(extent),
+        }
+    }
 }
 
 /// The filter pipeline applied to every chunk on its way to disk.
 ///
 /// HDF5 records filters as an *ordered list* that a reader inverts in reverse.
-/// This writer composes that list from three independent entry points —
-/// [`super::FileWriter::set_shuffle`], [`super::FileWriter::set_deflate`] and
-/// [`super::FileWriter::set_fletcher32`], callable in any order — so it stores
-/// the *choice* of each filter here and lets [`super::pipeline`] lay them down
-/// in the one canonical order libhdf5/h5py write: shuffle, then deflate, then
-/// fletcher32.  A `Filter` with nothing set is never stored — the field it
+/// This writer composes that list from the independent `set_*` entry points of
+/// [`super::api_filters`], callable in any order — so it stores the *choice* of
+/// each filter here and lets [`super::pipeline`] lay them down in the one
+/// canonical order h5py writes.  A `Filter` with nothing set is never stored — the field it
 /// lives behind is `None` for an unfiltered dataset.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Filter {
@@ -80,6 +113,13 @@ pub(crate) struct Filter {
     pub(crate) deflate: Option<u8>,
     /// Fletcher-32 per-chunk checksum (HDF5 filter id 3), appended last.
     pub(crate) fletcher32: bool,
+    /// Scale-offset (HDF5 filter id 6), applied before all others.
+    pub(crate) scaleoffset: Option<ScaleOffset>,
+    /// N-bit (HDF5 filter id 5), applied before shuffle.
+    pub(crate) nbit: bool,
+    /// szip (HDF5 filter id 4) with this many pixels per block, in deflate's
+    /// place.
+    pub(crate) szip: Option<(SzipCoding, u32)>,
 }
 
 impl Filter {
@@ -89,7 +129,12 @@ impl Filter {
     /// on, so this is `true` for every stored pipeline; it exists so the emitter
     /// can refuse to write an empty pipeline message rather than assume.
     pub(crate) fn is_active(&self) -> bool {
-        self.shuffle || self.deflate.is_some() || self.fletcher32
+        self.shuffle || self.deflate.is_some() || self.fletcher32 || self.needs_datatype()
+    }
+
+    /// Is there a filter that only works for some datatypes or chunk shapes?
+    pub(crate) fn needs_datatype(&self) -> bool {
+        self.scaleoffset.is_some() || self.nbit || self.szip.is_some()
     }
 }
 
@@ -134,12 +179,26 @@ pub(crate) struct DatasetDesc {
     /// class-9 sequence type and each element becomes a 16-byte global-heap
     /// reference, exactly as a vlen string does.
     pub(crate) vlen_seqs: Option<Vec<Vec<u8>>>,
+    /// The file addresses inside [`Self::raw`], which is zero in their places,
+    /// and the global heap objects that come with them.
+    pub(crate) refs: ValueRefs,
     /// Position in the enclosing group's creation order, stamped on insertion
     /// by [`GroupNode::push_dataset`].
     pub(crate) creation_order: u64,
 }
 
 impl DatasetDesc {
+    /// Do the elements hold file addresses, in [`Self::raw`]?
+    pub(crate) fn has_addresses(&self) -> bool {
+        !self.refs.patches.is_empty()
+            || (self.vlen_seqs.is_none() && self.dtype.as_ref().is_some_and(|d| d.needs_patches))
+    }
+
+    /// Are the elements complete only once the file is laid out?
+    pub(crate) fn has_heap_ids_or_addresses(&self) -> bool {
+        self.vlen_strings.is_some() || self.vlen_seqs.is_some() || self.has_addresses()
+    }
+
     /// On-disk size of one element, in bytes.
     ///
     /// **The** definition of a dataset's stride.  A structured datatype's
@@ -173,26 +232,31 @@ impl DatasetDesc {
         }
     }
 
-    /// The chunk shape and unlimited flag, for a chunked dataset.
-    pub(crate) fn chunked(&self) -> Option<(&[usize], bool)> {
+    /// The chunk shape and the largest extents, for a chunked dataset.
+    pub(crate) fn chunked(&self) -> Option<(&[usize], &MaxShape)> {
         match &self.storage {
-            Storage::Contiguous => None,
+            Storage::Contiguous | Storage::Virtual { .. } => None,
             Storage::Chunked {
                 chunk_shape,
-                unlimited_dim0,
-            } => Some((chunk_shape, *unlimited_dim0)),
+                max_shape,
+            } => Some((chunk_shape, max_shape)),
         }
     }
 
-    /// Does dimension 0 have an unlimited maximum extent?
-    pub(crate) fn unlimited_dim0(&self) -> bool {
-        matches!(
-            self.storage,
-            Storage::Chunked {
-                unlimited_dim0: true,
-                ..
-            }
-        )
+    /// Largest extent of each dimension.
+    pub(crate) fn max_shape(&self) -> &MaxShape {
+        match &self.storage {
+            Storage::Contiguous => &MaxShape::Fixed,
+            Storage::Chunked { max_shape, .. } | Storage::Virtual { max_shape, .. } => max_shape,
+        }
+    }
+
+    /// The list of sources, for a virtual dataset.
+    pub(crate) fn virtual_mapping(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Virtual { mapping, .. } => Some(mapping),
+            _ => None,
+        }
     }
 }
 
@@ -292,10 +356,20 @@ pub(crate) struct GroupNode {
     /// that it tracks it.  Implies [`GroupStyle::LinkMessage`], which is the
     /// only style with anywhere to put the field.
     pub(crate) track_order: bool,
+    /// When set, a dense group also has an index by creation order.  Implies
+    /// [`Self::track_order`].
+    pub(crate) index_order: bool,
     /// One past the highest creation order handed out in this group.
     pub(crate) next_creation_order: u64,
     /// Position in the *parent* group's creation order; 0 for the root.
     pub(crate) creation_order: u64,
+    /// How this group stores its attributes.
+    pub(crate) attr_storage: AttrStorage,
+    /// The same for the datasets of this group that differ from the default.
+    pub(crate) dataset_attr_storage: HashMap<String, AttrStorage>,
+    /// Names of all members, so that a check for duplicates takes the same time
+    /// in a group of any size.
+    names: HashSet<String>,
 }
 
 impl GroupNode {
@@ -309,8 +383,12 @@ impl GroupNode {
             attrs: Vec::new(),
             style: GroupStyle::SymbolTable,
             track_order: false,
+            index_order: false,
             next_creation_order: 0,
             creation_order: 0,
+            attr_storage: AttrStorage::default(),
+            dataset_attr_storage: HashMap::new(),
+            names: HashSet::new(),
         }
     }
 
@@ -328,18 +406,21 @@ impl GroupNode {
     /// than three independent ones that cannot be interleaved again.
     pub(super) fn push_dataset(&mut self, mut desc: DatasetDesc) {
         desc.creation_order = self.take_creation_order();
+        self.names.insert(desc.name.clone());
         self.datasets.push(desc);
     }
 
     /// Add a sub-group, stamping it with this group's next creation order.
     pub(super) fn push_group(&mut self, mut node: GroupNode) {
         node.creation_order = self.take_creation_order();
+        self.names.insert(node.name.clone());
         self.groups.push(node);
     }
 
     /// Add a link, stamping it with this group's next creation order.
     pub(super) fn push_link(&mut self, mut link: LinkDesc) {
         link.creation_order = self.take_creation_order();
+        self.names.insert(link.name.clone());
         self.links.push(link);
     }
 
@@ -363,9 +444,7 @@ impl GroupNode {
 /// only mean one thing, so all three have to be consulted at every insertion
 /// point.
 pub(super) fn name_taken(node: &GroupNode, name: &str) -> bool {
-    node.datasets.iter().any(|ds| ds.name == name)
-        || node.groups.iter().any(|grp| grp.name == name)
-        || node.links.iter().any(|link| link.name == name)
+    node.names.contains(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +715,7 @@ mod tests {
             filter: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         }
     }
@@ -802,7 +882,8 @@ mod tests {
             body: vec![0u8; 8],
             elem_size: 12,
             label: "test".to_string(),
-            vlen_base: None,
+            vlen_width: None,
+            needs_patches: false,
         });
         assert_eq!(ds.elem_size(), 12);
         assert_eq!(ds.datatype_body().map(<[u8]>::len), Some(8));

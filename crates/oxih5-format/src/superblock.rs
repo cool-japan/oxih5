@@ -1,7 +1,8 @@
 use oxih5_core::OxiH5Error;
 
 /// HDF5 file signature.
-const HDF5_SIGNATURE: [u8; 8] = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a];
+/// The eight bytes every HDF5 superblock starts with.
+pub const HDF5_SIGNATURE: [u8; 8] = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a];
 
 /// Parsed HDF5 superblock fields needed for navigation.
 ///
@@ -131,6 +132,23 @@ pub fn parse(data: &[u8]) -> Result<Superblock, OxiH5Error> {
     }
 }
 
+impl Superblock {
+    /// Refuse a file whose addresses or lengths are not eight bytes wide, which
+    /// the other parsers of this crate assume.
+    ///
+    /// # Errors
+    ///
+    /// [`OxiH5Error::NotImplemented`] for such a file.
+    pub fn require_wide_addresses(&self) -> Result<(), OxiH5Error> {
+        match (self.size_of_offsets, self.size_of_lengths) {
+            (8, 8) => Ok(()),
+            (offsets, lengths) => Err(OxiH5Error::NotImplemented(format!(
+                "files with {offsets}-byte addresses and {lengths}-byte lengths"
+            ))),
+        }
+    }
+}
+
 /// Parse superblock version 0.
 fn parse_v0(data: &[u8]) -> Result<Superblock, OxiH5Error> {
     if data.len() < 96 {
@@ -145,7 +163,7 @@ fn parse_v0(data: &[u8]) -> Result<Superblock, OxiH5Error> {
 
     // Only standard 8-byte offsets/lengths are supported.
     if size_of_offsets != 8 || size_of_lengths != 8 {
-        return Err(OxiH5Error::Format(format!(
+        return Err(OxiH5Error::NotImplemented(format!(
             "superblock v0: requires soo=8/sol=8, got soo={size_of_offsets}/sol={size_of_lengths}"
         )));
     }
@@ -188,7 +206,7 @@ fn parse_v1(data: &[u8]) -> Result<Superblock, OxiH5Error> {
 
     // Only standard 8-byte offsets/lengths are supported.
     if size_of_offsets != 8 || size_of_lengths != 8 {
-        return Err(OxiH5Error::Format(format!(
+        return Err(OxiH5Error::NotImplemented(format!(
             "superblock v1: requires soo=8/sol=8, got soo={size_of_offsets}/sol={size_of_lengths}"
         )));
     }
@@ -366,7 +384,7 @@ pub struct SuperblockExtension {
     pub btree_k: Option<BtreeKValues>,
     /// "Shared Message Table" (type `0x000F`) table address, if present.
     pub shared_message_table_address: Option<u64>,
-    /// `true` if a "File Space Info" message (type `0x0018`) is present.
+    /// `true` if a "File Space Info" message (type `0x0017`) is present.
     pub file_space_info_present: bool,
     /// The "File Space Info" strategy byte, when the message is present and
     /// long enough to contain it (byte index 1 in both message versions).
@@ -382,7 +400,7 @@ pub struct SuperblockExtension {
 /// or a v2/v3 extension address equal to the undefined sentinel).  Otherwise
 /// the extension object header is parsed via [`crate::header::parse_messages`]
 /// and its B-tree 'K' Values (0x0013), Shared Message Table (0x000F), File
-/// Space Info (0x0018) and Driver Info (0x0014) messages are decoded.
+/// Space Info (0x0017) and Driver Info (0x0014) messages are decoded.
 ///
 /// A malformed message body (too short to decode, or an unsupported message
 /// version) yields a typed error rather than being silently ignored.
@@ -405,7 +423,7 @@ pub fn read_superblock_extension(data: &[u8]) -> Result<Option<SuperblockExtensi
                     Some(decode_shared_message_table(&msg.data, sb.size_of_offsets)?);
             }
             // File Space Info: capture presence and (if available) the strategy byte.
-            0x0018 => {
+            0x0017 => {
                 ext.file_space_info_present = true;
                 // Both message versions place the strategy at byte index 1.
                 ext.file_space_strategy = msg.data.get(1).copied();
@@ -560,7 +578,7 @@ mod tests {
     fn test_superblock_v1_bad_offset_width() {
         let mut sb = build_v1();
         sb[13] = 4; // unsupported soo
-        assert!(matches!(parse(&sb), Err(OxiH5Error::Format(_))));
+        assert!(matches!(parse(&sb), Err(OxiH5Error::NotImplemented(_))));
     }
 
     #[test]
