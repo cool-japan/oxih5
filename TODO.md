@@ -1,28 +1,35 @@
 # OxiH5 Project TODO
 
-## Status — 0.2.4 (2026-08-06)
+## Status — 0.3.0 (2026-12-31)
 
-Functional read/write HDF5 library (~31.1 k SLOC Rust in `crates/*/src`, 987
-tests with `--all-features` / 966 with default features + 21 doc tests, all
-pass; clippy `--workspace --all-features --all-targets` clean).
-Files written by `FileWriter` / `NcFileWriter` are verified byte-openable by
-**h5py 3.16 (libhdf5 2.0.0)** and **netCDF4-python 1.7.4** — 0.2.2 landed a
-44-agent differential interop audit (33 conformance defects fixed, 9 writer
-capability gaps closed) and 0.2.3 closed six more writer capability gaps plus
-the extensible-array chunk-index reader (see `CHANGELOG.md`, milestone M12 and
-the 0.2.3+ roadmap below).
-Supports superblock v0/v1/v2/v3 (+ v2/v3 superblock extension parsing:
-B-tree K values, shared message table, file space info, driver info via
-`File::superblock_extension()`), object header v1/v2 (+continuation, with
-creation-order now correctly threaded through OCHK continuation blocks),
-B-tree v1/v2, local heap, SNOD, fractal heap (FRHP+FHDB+FHIB), extensible/fixed array
-chunk indices, all 11 datatype classes, dataspace v1/v2, attributes (0x000C
-v1/v2/v3), filter pipeline (deflate/shuffle/fletcher32/nbit/scaleoffset), fill
-value, global heap, and **contiguous + compact + chunked + virtual** layouts.  New-style
-groups (libver='latest'): Link Info (0x0002), Link messages (0x0006), fractal
-heap traversal for large groups (>8 links), B-tree v2 type-5 name index.
-Verified against real h5py fixtures including superblock v3, 20-dataset large
-groups, 2-D partial-edge chunks.  Write support via `FileWriter`.
+Read/write HDF5 library (~43.0 k SLOC Rust in `crates/*/src`, 1129 tests with
+`--all-features` / 1107 with default features + 33 doc tests, all pass; clippy
+`--workspace --all-features --all-targets` clean).
+
+0.3.0 closed every open reader and writer gap of the 0.2.3+ roadmap (milestone
+M13 below, details in `CHANGELOG.md`). libhdf5 is the judge of both directions:
+what h5py 3.16 (libhdf5 2.0.0) and netCDF4-python 1.7.4 write is read and
+compared by value (`h5py_matrix_tests.rs`), and they read, extend and change what
+OxiH5 writes or edits.
+
+Reads superblock v0 to v3 with extensions, object headers v1/v2, both group
+styles with every index, all 11 datatype classes nested in any way, attributes
+in the header and in dense storage, every storage layout and chunk index, and
+the filters deflate, shuffle, fletcher32, n-bit, scale-offset and (feature)
+szip. Writes with `FileWriter`, and changes existing files with `FileEditor`.
+
+Known limits, each a typed error:
+- Files with addresses or lengths of 4 bytes.
+- `FileEditor` on files that record free space, allocate it in pages, hold a
+  metadata cache image or are marked as open for writing; and adding to fractal
+  heaps with filters.
+- `File::dataset` on a virtual dataset with variable-length elements
+  (`dataset_values`, `dataset_strings` and `dataset_vlen_sequences` read it).
+- Compact storage of variable-length values and references.
+
+Not an error, but good to know: the space of blocks that `FileEditor` replaces is
+not reused (`h5repack` recovers it). Scale-offset chunks of floats can differ
+from those of libhdf5 in the last stored bit, because it rounds in another order.
 
 ---
 
@@ -170,11 +177,19 @@ two of them found real crashes on their first run. 987 tests (`--all-features`)
 / 966 default + 21 doc tests pass; clippy / rustdoc clean. Item-by-item detail
 is in the roadmap list immediately below.
 
+### M13 — No open reader or writer gaps (0.3.0)
+- [x] Readers: a differential matrix of some 3300 values against h5py 3.16 and
+      netCDF4 1.7.4; dense attributes, complete fractal heaps and version-2
+      B-trees, paged fixed arrays, scale-offset and n-bit for every type, virtual
+      datasets with every kind of selection, external data files, user blocks,
+      old layout messages, shared messages, access to a dataset without its values.
+- [x] Writers: the items G007, G009, G018 and G019 and the known bounds below.
+- [x] `FileEditor`: item G005.
+- [x] Allocations sized by the file are checked (`oxih5_format::limits`).
+
 ### 0.2.3+ Roadmap — remaining capability gaps
-_All 987 `--all-features` tests pass (no remaining test failures). These are
-writer capability gaps surfaced by the 0.2.2 interop audit but deliberately not
-attempted in 0.2.2; each has a reader that already parses the corresponding
-feature, so round-trip fidelity is the target._
+_Writer capability gaps surfaced by the 0.2.2 interop audit. All are closed as of
+0.3.0._
 - [x] **G004 — compound (structured/record) datatype datasets (closed in 0.2.3).**
       `create_compound_dataset(path, fields, record_size, rows, shape)` takes an
       `oxih5_core::CompoundField` list — the very type the reader produces — and
@@ -185,12 +200,15 @@ feature, so round-trip fidelity is the target._
       Overlapping members, a member past the record, duplicate/empty names and
       unwritable member types are typed errors at the call
       (`crates/oxih5/tests/wave5_dtype_tests.rs`).
-- [ ] **G005 — resize/append after creation + modify-existing-file mode.**
-      `FileWriter` is build-once; `write_dataset_in_place` (0.2.1) covers only
-      same-size overwrite. Need extend-dataset and open-append.
-- [ ] **G007 (remainder) — scaleoffset / nbit / szip filters on write.**
-      Fletcher32 + shuffle + deflate shipped in 0.2.2; the other three read-side
-      filters still have no write path.
+- [x] **G005 — resize/append after creation + modify-existing-file mode (closed in
+      0.3.0).** `FileEditor`: `extend_dataset`, `append`, `write_dataset_slice`,
+      `write_dataset_hyperslab`, `add`, `set_attributes`; for every chunk index.
+      Checked against libhdf5 making the same changes, and by libhdf5 changing
+      the result further (`h5py_edit_tests.rs`, `h5py_add_tests.rs`).
+- [x] **G007 — scaleoffset / nbit / szip filters on write (closed in 0.3.0).**
+      `set_scaleoffset`, `set_nbit`, `set_szip` (feature `szip`), chunk bytes
+      compared with libhdf5's. h5py's wheels have no szip, so netCDF4's libhdf5
+      is the judge there.
 - [x] **G008 — big-endian datasets and attributes (closed in 0.2.3).**
       `FileWriter::write_dataset_numeric` / `write_numeric_attr` /
       `write_numeric_scalar_attr` take an explicit `ByteOrder`, and
@@ -198,9 +216,8 @@ feature, so round-trip fidelity is the target._
       `Dtype`. Covers ≥2-D and big-endian attributes. Verified by h5py 3.16 /
       libhdf5 2.0.0 reporting `>f4`/`>f8`/`>i2`/`>i4`/`>i8`/`>u2`/`>u4`/`>u8`
       with exact values (`crates/oxih5/tests/be_f16_write_tests.rs`).
-- [ ] **G009 (remainder) — arbitrary enum datatype datasets.** numpy `bool`
-      shipped in 0.2.2 as a class-8 enum; general enums (arbitrary member
-      name/value tables over any base type) remain.
+- [x] **G009 — arbitrary enum datatype datasets (closed in 0.3.0).**
+      `create_enum_dataset`, over any integer base type.
 - [x] **G011 — soft / external / hard-alias link creation on write (closed in
       0.2.3).** `create_soft_link` / `create_external_link` / `create_hard_link`.
       A soft link is a cache-type-2 symbol table entry with its target interned
@@ -245,37 +262,22 @@ feature, so round-trip fidelity is the target._
       also uncovered and fixed a read-side bug: `parse_array` read the extents
       as 8-byte fields and ignored the version-2 reserved bytes and permutation
       indices, so oxih5 could not read *any* libhdf5-authored array dataset.
-- [ ] **G018 — virtual dataset (VDS) write.** VDS reads shipped in 0.1.4; no
-      write path for the mapping/global-heap block.
-- [ ] **G019 — region-reference datasets and attributes.** Object references
-      write; region references do not.
+- [x] **G018 — virtual dataset (VDS) write (closed in 0.3.0).**
+      `create_virtual_dataset`, with unlimited selections and `%b` names
+      (`h5py_storage_tests.rs`).
+- [x] **G019 — region-reference datasets and attributes (closed in 0.3.0).**
+      `create_dataset_from_values` / `write_attr_values` with
+      `WriteValue::RegionRef`.
 
 #### Known bounds of the 0.2.3 link / datatype writers
-_Each of these is a deliberate edge of what the new writers emit, not a bug;
-every one is a typed error rather than a silently wrong file._
-- [ ] **A dense group's fractal heap is one root direct block.** Its link
-      messages must fit a single 65 536-byte block (roughly four thousand
-      members); past that, `FractalHeapWriter::plan` returns a typed error
-      instead of growing an indirect root, which needs a doubling table and
-      "FHIB" blocks the writer does not emit. The *read* side already traverses
-      indirect roots.
-- [ ] **A link name index is a single version-2 B-tree leaf.** Node size is a
-      per-tree creation parameter, so the leaf is sized to hold every record —
-      legal, and enough for any heap that fits one direct block — but no "BTIN"
-      internal nodes are written.
-- [ ] **Creation order is tracked, not indexed.** No type-6 (creation-order)
-      version-2 B-tree is emitted, so `H5_INDEX_CRT_ORDER` iteration in libhdf5
-      falls back to name order; the per-link creation-order *fields* and the
-      stored link order both preserve it, which is what a linear reader sees.
-- [ ] **A structured datatype's members are inline scalars.** A compound member,
-      an array base, or a vlen sequence base may be any type an `ElemType`
-      names (numeric in either byte order, fixed-length string, boolean enum) —
-      not a nested compound, array or variable-length type. The read side
-      decodes those; the encoder reports them rather than guessing at a layout.
-- [ ] **Variable-length datasets are contiguous.** `set_deflate`, `set_shuffle`,
-      `set_fletcher32`, `set_chunking` and `set_compact` all refuse a ragged
-      dataset, because its data area is global-heap references rather than the
-      values a filter or an inline layout would act on.
+_All lifted in 0.3.0._
+- [x] A dense group's fractal heap grows indirect blocks and stores huge objects
+      (`write/fractal_heap.rs`); there is no limit on the number of members.
+- [x] The version-2 B-tree indexes have internal nodes (`write/btree_v2.rs`).
+- [x] Creation order can be indexed: `set_creation_order_indexed`.
+- [x] Structured datatypes nest in any way (`create_dataset_from_values`).
+- [x] Variable-length datasets can be chunked, filtered and grown. Only the
+      compact layout stays closed to them.
 - [x] **Read-side: extensible-array chunk indexes (closed in 0.2.3).** The
       index libhdf5 selects for a chunked dataset with exactly one unlimited
       dimension (`create_dataset(..., chunks=..., maxshape=(None, ...))` under

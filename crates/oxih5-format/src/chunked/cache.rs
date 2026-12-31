@@ -19,12 +19,31 @@ use std::sync::{Arc, RwLock};
 #[derive(Debug, Default, Clone)]
 pub struct ChunkIndexCache {
     pub(super) inner: CacheMap,
+    pub(super) max_read_bytes: Option<usize>,
 }
 impl ChunkIndexCache {
     /// Create an empty cache.
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Limit every buffer a chunked read allocates to `max` bytes; `None`, the
+    /// default, sets no limit.
+    ///
+    /// The limit travels with the cache because both belong to one open file
+    /// and accompany every read from it.  Clones made afterwards share the
+    /// cached records and carry the limit.
+    #[must_use]
+    pub fn with_max_read_bytes(mut self, max: Option<usize>) -> Self {
+        self.max_read_bytes = max;
+        self
+    }
+
+    /// The limit set by [`ChunkIndexCache::with_max_read_bytes`].
+    pub fn max_read_bytes(&self) -> Option<usize> {
+        self.max_read_bytes
+    }
+
     /// Return the cached records for `key`, or compute + cache them on first access.
     ///
     /// `compute` is only called when the key is absent.  On success the result

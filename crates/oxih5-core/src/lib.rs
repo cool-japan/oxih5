@@ -91,6 +91,10 @@ pub enum Dtype {
     },
     Compound {
         fields: Vec<CompoundField>,
+        /// Record size in bytes, as the file declares it.  Larger than the end
+        /// of the last field when the record is padded, as a C struct usually
+        /// is: consecutive records are `size` bytes apart.
+        size: usize,
     },
     Array {
         base: Box<Dtype>,
@@ -138,7 +142,7 @@ impl std::fmt::Display for Dtype {
                     None => write!(f, "String ({}, variable-length)", cs),
                 }
             }
-            Dtype::Compound { fields } => {
+            Dtype::Compound { fields, .. } => {
                 let names: Vec<&str> = fields.iter().map(|fi| fi.name.as_str()).collect();
                 write!(f, "Compound {{{}}}", names.join(", "))
             }
@@ -170,21 +174,66 @@ impl Dtype {
                 RefType::Region => 12,
             }),
             Dtype::Enum { base, .. } => base.size(),
-            Dtype::Array { base, dims } => {
-                let elems: usize = dims.iter().product();
-                base.size().map(|s| s * elems)
-            }
-            Dtype::Compound { fields } => {
-                let mut total = 0usize;
-                for f in fields {
-                    let fs = f.dtype.size()?;
-                    total = total.max(f.offset + fs);
-                }
-                Some(total)
-            }
+            Dtype::Array { base, dims } => array_size(base.size()?, dims),
+            Dtype::Compound { size, .. } => Some(*size),
             Dtype::VarLen { .. } => None,
         }
     }
+
+    /// Bytes one element of this datatype occupies **in the file**.
+    ///
+    /// Equal to [`Dtype::size`] for fixed-size datatypes.  A variable-length
+    /// element (a sequence or a variable-length string) is stored as a
+    /// fixed-size global-heap reference, [`VLEN_REFERENCE_SIZE`] bytes, and an
+    /// array of them as that many references back to back.
+    ///
+    /// This is the stride to step through [`Dataset::data`] with.  `None` means
+    /// the size does not fit in `usize`, which only a damaged file declares.
+    pub fn stored_size(&self) -> Option<usize> {
+        match self {
+            Dtype::VarLen { .. }
+            | Dtype::String {
+                fixed_len: None, ..
+            } => Some(VLEN_REFERENCE_SIZE),
+            Dtype::Array { base, dims } => array_size(base.stored_size()?, dims),
+            Dtype::Enum { base, .. } => base.stored_size(),
+            other => other.size(),
+        }
+    }
+
+    /// `true` when an element holds a variable-length value at any depth, so
+    /// that its stored bytes contain global-heap references.
+    pub fn contains_vlen(&self) -> bool {
+        match self {
+            Dtype::VarLen { .. }
+            | Dtype::String {
+                fixed_len: None, ..
+            } => true,
+            Dtype::Array { base, .. } | Dtype::Enum { base, .. } => base.contains_vlen(),
+            Dtype::Compound { fields, .. } => fields.iter().any(|f| f.dtype.contains_vlen()),
+            _ => false,
+        }
+    }
+
+    /// `true` when the stored bytes of an element are or contain addresses in
+    /// the file: of variable-length values, or of objects it refers to.
+    pub fn contains_addresses(&self) -> bool {
+        match self {
+            Dtype::Reference { .. } => true,
+            Dtype::Array { base, .. } => base.contains_addresses(),
+            Dtype::Compound { fields, .. } => fields.iter().any(|f| f.dtype.contains_addresses()),
+            other => other.contains_vlen(),
+        }
+    }
+}
+
+/// Size in the file of one variable-length element: sequence length (4),
+/// global-heap collection address (8) and heap object index (4).
+pub const VLEN_REFERENCE_SIZE: usize = 16;
+
+/// `elem × product(dims)`, or `None` when that does not fit in `usize`.
+fn array_size(elem: usize, dims: &[usize]) -> Option<usize> {
+    dims.iter().try_fold(elem, |acc, &d| acc.checked_mul(d))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -395,6 +444,12 @@ pub enum Link {
         file: std::string::String,
         path: std::string::String,
     },
+    /// A link of a type that an application has registered. Only that
+    /// application knows what it leads to.
+    UserDefined {
+        /// The link type, 65 to 255.
+        kind: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -498,7 +553,12 @@ impl Dataset {
             }
         }
 
+        // The bytes really present bound every size computed below: `shape` and
+        // the element size come from the file and may claim far more.
         let elem_size = self.dtype_size()?;
+        array_size(elem_size, &self.shape)
+            .filter(|&needed| needed <= self.data.len())
+            .ok_or(OxiH5Error::DataTruncated)?;
         let out_shape: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
         let out_elems: usize = out_shape.iter().product();
         let mut out_data = vec![0u8; out_elems * elem_size];
@@ -695,6 +755,7 @@ mod tests {
         );
         assert_eq!(
             Dtype::Compound {
+                size: 12,
                 fields: vec![
                     CompoundField {
                         name: "x".into(),

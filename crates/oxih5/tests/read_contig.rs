@@ -1537,7 +1537,7 @@ fn test_compound_dataset_three_fields() {
         ds.dtype
     );
     // Verify we have 3 fields (x, y, idx).
-    if let oxih5::Dtype::Compound { fields } = &ds.dtype {
+    if let oxih5::Dtype::Compound { fields, .. } = &ds.dtype {
         assert_eq!(fields.len(), 3, "expected 3 compound fields");
         let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         assert!(names.contains(&"x"), "missing 'x' field");

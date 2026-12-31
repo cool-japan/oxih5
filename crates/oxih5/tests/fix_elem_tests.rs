@@ -82,8 +82,10 @@ fn empty_string_attr_round_trips_and_keeps_siblings() {
     w.create_group("grp").unwrap();
     w.write_string_attr("grp", "g_empty", "").unwrap();
     w.write_string_attr("grp", "g_str", "world").unwrap();
-    w.write_root_str_attr("r_empty", "");
-    w.write_root_str_attr("r_str", "title");
+    w.write_root_str_attr("r_empty", "")
+        .expect("root attribute");
+    w.write_root_str_attr("r_str", "title")
+        .expect("root attribute");
     w.build(&path).unwrap();
 
     let file = oxih5::open(&path).unwrap();
@@ -131,8 +133,10 @@ fn empty_string_attr_lets_h5py_enumerate_every_sibling() {
     w.create_group("grp").unwrap();
     w.write_string_attr("grp", "g_empty", "").unwrap();
     w.write_string_attr("grp", "g_str", "world").unwrap();
-    w.write_root_str_attr("r_empty", "");
-    w.write_root_str_attr("r_str", "title");
+    w.write_root_str_attr("r_empty", "")
+        .expect("root attribute");
+    w.write_root_str_attr("r_str", "title")
+        .expect("root attribute");
     w.build(&path).unwrap();
 
     let script = format!(
@@ -218,26 +222,14 @@ fn vlen_string_dataset_declares_utf8_to_h5py() {
 // R004 — empty attribute name is rejected
 // ---------------------------------------------------------------------------
 
-/// `build()` must fail for an object that carries a zero-length attribute name,
-/// and no file may be produced.
+/// No object can be given an attribute with an empty name.
 #[test]
-fn empty_attribute_name_fails_the_build() {
-    let path = tmp_path("r004_reject");
+fn empty_attribute_name_is_refused() {
     let mut w = FileWriter::new();
-    w.write_dataset_i32("ds", &[1], &[1]).unwrap();
-    w.write_i32_attr("ds", "", 7).unwrap(); // accepted at attach time
-    let err = w
-        .build(&path)
-        .expect_err("empty attr name must fail the build");
-    assert!(
-        err.to_string().contains("empty"),
-        "error should explain the empty name, got: {err}"
-    );
-    assert!(
-        !path.exists(),
-        "no file may be produced for a rejected build"
-    );
-    cleanup(&path);
+    w.write_dataset_i32("ds", &[1], &[1]).expect("dataset");
+    assert!(w.write_i32_attr("ds", "", 7).is_err());
+    assert!(w.write_i32_attr("/", "", 7).is_err());
+    w.build_to_vec().expect("the writer is still usable");
 }
 
 // ---------------------------------------------------------------------------

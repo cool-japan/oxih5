@@ -165,7 +165,7 @@ impl From<&Dtype> for NcType {
             // Opaque
             Dtype::Opaque { size, .. } => NcType::Opaque(*size),
             // Compound
-            Dtype::Compound { fields } => NcType::Compound {
+            Dtype::Compound { fields, .. } => NcType::Compound {
                 name: std::string::String::new(),
                 fields: fields
                     .iter()
@@ -334,6 +334,7 @@ mod tests {
     #[test]
     fn test_nc_type_from_compound() {
         let dtype = Dtype::Compound {
+            size: 8,
             fields: vec![
                 CompoundField {
                     name: "x".to_string(),

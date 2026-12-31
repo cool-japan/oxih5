@@ -1,225 +1,169 @@
+//! Reading objects from a fractal heap (signature "FRHP").
+//!
+//! The heap holds the links and attributes of an object once they no longer fit
+//! into its header, and the messages a file shares between objects. An object
+//! is found by the heap ID that an index holds for it:
+//!
+//! * a **managed** object lives in one of the heap's blocks, which form a
+//!   "doubling table": rows of blocks whose size doubles from row to row, with
+//!   further tables ("indirect blocks") where a block would be too large;
+//! * a **huge** object has a place of its own in the file;
+//! * a **tiny** object is inside the heap ID itself.
+
+use std::sync::{Mutex, OnceLock};
+
+use crate::btree_v2_walk::read_records;
 use oxih5_core::{FilterPipeline, OxiH5Error};
 
-/// Optional I/O-filter descriptor for a fractal heap whose *root direct block*
-/// is stored filtered (e.g. deflate-compressed) on disk.
+/// The filters the heap's direct blocks and huge objects are stored with.
 #[derive(Debug, Clone)]
 struct FhIoFilter {
-    /// On-disk (compressed) size of the filtered root direct block, in bytes.
+    /// Stored size of the root block when that is a direct block.
     filtered_root_size: u64,
-    /// I/O filter mask indicating which filters were skipped for the root block.
+    /// Filters that were skipped for that root block.
     filter_mask: u32,
-    /// The filter pipeline to invert when reading the root direct block.
     pipeline: FilterPipeline,
 }
 
-// ---------------------------------------------------------------------------
-// Fractal Heap reader
-// ---------------------------------------------------------------------------
+/// A direct block as the doubling table points at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectBlock {
+    address: u64,
+    /// Size in the heap's address space, which is its size without filters.
+    size: u64,
+    /// Stored size and skipped filters, in a heap with filters.
+    filtered: Option<(u64, u32)>,
+}
 
-/// Fractal heap reader for HDF5 new-style groups (signature "FRHP").
+/// Fractal heap reader.
 ///
-/// The fractal heap stores variable-length objects such as group names and
-/// links, and is used by new-style HDF5 groups (v2 B-tree + fractal heap
-/// instead of old-style SNOD + local heap).
-///
-/// Only "managed" (type-0) heap IDs are supported; huge and tiny objects
-/// return `NotImplemented`.
-///
-/// The lifetime `'a` is tied to the `file_data` slice from which this heap was
-/// parsed.  No copy of the file bytes is made (T8 optimization: eliminates the
-/// previous `Arc::new(file_data.to_vec())` per new-style group traversal).
+/// Borrows the file bytes; nothing is copied until an object is read.
 #[derive(Debug)]
 pub struct FractalHeap<'a> {
-    /// Borrow of the raw file bytes — no allocation on construction.
     file_data: &'a [u8],
-    /// Byte offset of the "FRHP" header within `file_data`.
     header_address: u64,
-    /// Number of bytes in every heap ID (2..=255).
-    heap_id_len: u8,
-    /// Maximum size (bytes) of a managed (inline) object.
-    ///
-    /// Stored from the FRHP header; currently unused in read paths but retained
-    /// for completeness / debug output.
-    #[allow(dead_code)]
+    heap_id_len: u16,
     max_managed_obj_size: u32,
+    /// Index of huge objects that their heap IDs do not locate directly.
+    huge_index_address: u64,
     /// Address of the root direct/indirect block (u64::MAX = empty).
     root_block_address: u64,
-    /// Starting block size of the doubling table.
     starting_block_size: u64,
-    /// Maximum size of a direct block.
     max_direct_block_size: u64,
-    /// Width of the doubling table (columns per row).
+    /// Blocks per row.
     table_width: u16,
-    /// Number of bits needed to express the maximum heap virtual address.
+    /// Bits of the heap's address space.
     max_heap_size_bits: u16,
-    /// Starting rows count stored in the root indirect block header.
     root_indirect_rows: u16,
-    /// Current number of rows in the root block (0 = direct root).
+    /// Rows of the root indirect block; 0 when the root is a direct block.
     current_rows: u16,
-    /// File size_of_offsets (from the superblock).
-    ///
-    /// The FHDB and FHIB "Block Offset" field is encoded as this many bytes
-    /// (empirically: soo, not `ceil(max_heap_size_bits/8)`).
-    size_of_offsets: u8,
-    /// Present when the root direct block is stored filtered (I/O filters).
     io_filter: Option<FhIoFilter>,
+    /// The direct block decoded last. Neighbouring objects share a block, and
+    /// decompressing it once per object would be quadratic.
+    decoded: Mutex<Option<(DirectBlock, Vec<u8>)>>,
+    huge_index: OnceLock<Vec<&'a [u8]>>,
+}
+
+fn bad(what: impl std::fmt::Display) -> OxiH5Error {
+    OxiH5Error::Format(format!("FractalHeap: {what}"))
+}
+
+/// An unsigned little-endian number of up to eight bytes.
+fn uint(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .take(8)
+        .rev()
+        .fold(0, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+/// `len` bytes at `address`.
+fn slice_at(file: &[u8], address: u64, len: u64) -> Result<&[u8], OxiH5Error> {
+    usize::try_from(address)
+        .ok()
+        .zip(usize::try_from(len).ok())
+        .and_then(|(a, n)| file.get(a..a.checked_add(n)?))
+        .ok_or_else(|| bad(format!("{len} bytes at {address:#x} are outside the file")))
+}
+
+/// Bytes needed for a number up to `max`.
+fn width_of(max: u64) -> usize {
+    (64 - max.leading_zeros() as usize).div_ceil(8).max(1)
 }
 
 impl<'a> FractalHeap<'a> {
-    // -----------------------------------------------------------------------
-    // Construction
-    // -----------------------------------------------------------------------
-
-    /// Parse a fractal heap starting at `header_address` in `file_data`.
+    /// Parse the heap whose header is at `header_address`.
     ///
-    /// `size_of_offsets` is the file-level `soo` field from the superblock (typically 8).
-    /// It is needed to decode the "Block Offset" field inside FHDB and FHIB nodes
-    /// which is stored in `soo` bytes regardless of `max_heap_size_bits`.
+    /// # Errors
     ///
-    /// `file_data` is borrowed for the lifetime of the returned `FractalHeap`.
-    /// No copy of the file bytes is made.
+    /// [`OxiH5Error::Format`] for a damaged header, and
+    /// [`OxiH5Error::NotImplemented`] when `size_of_offsets` is not 8.
     pub fn parse(
         file_data: &'a [u8],
         header_address: u64,
         size_of_offsets: u8,
     ) -> Result<Self, OxiH5Error> {
-        let base = usize::try_from(header_address).map_err(|_| {
-            OxiH5Error::Corrupted(format!(
-                "FractalHeap: header address {header_address} exceeds addressable range"
-            ))
-        })?;
-        let base4 = base.checked_add(4).ok_or_else(|| {
-            OxiH5Error::Corrupted(format!(
-                "FractalHeap: header address {header_address} too large"
-            ))
-        })?;
-        let d = file_data;
-
-        // Signature "FRHP"
-        let sig = d
-            .get(base..base4)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: truncated at signature".into()))?;
-        if sig != b"FRHP" {
-            return Err(OxiH5Error::Format(format!(
-                "FractalHeap: bad signature {:?} at {:#x}",
-                sig, base
+        if size_of_offsets != 8 {
+            return Err(OxiH5Error::NotImplemented(format!(
+                "fractal heap with addresses of {size_of_offsets} bytes"
             )));
         }
-
-        // Version
-        let version = *d
-            .get(base + 4)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: missing version byte".into()))?;
-        if version != 0 {
-            return Err(OxiH5Error::Format(format!(
-                "FractalHeap: unsupported version {version}"
+        // sig 4, version 1, ID length 2, filter length 2, flags 1, max managed
+        // size 4, next huge ID 8, huge index 8, then nine statistics of 8 bytes
+        // up to the doubling table at 110, and the end of the fixed part at 142.
+        let d = slice_at(file_data, header_address, 142)?;
+        if &d[..4] != b"FRHP" {
+            return Err(bad(format!(
+                "bad signature {:?} at {header_address:#x}",
+                &d[..4]
             )));
         }
+        if d[4] != 0 {
+            return Err(bad(format!("unsupported version {}", d[4])));
+        }
+        let u16_at = |at: usize| u16::from_le_bytes([d[at], d[at + 1]]);
+        let heap_id_len = u16_at(5);
+        let filter_len = u16_at(7);
 
-        // Byte 5: heap ID length
-        let heap_id_len = *d
-            .get(base + 5)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: missing heap_id_len".into()))?;
-
-        // Bytes 7–8: I/O Filters' Encoded Length (u16 LE).  When non-zero, an
-        // optional filter block follows "Current # Rows" (parsed below).  For the
-        // common unfiltered case this is 0 and the heap is read directly.
-        let io_filter_len = read_u16(d, base + 7)? as usize;
-
-        // Byte 7: flags (we read but don't act on them yet)
-        let _flags = *d
-            .get(base + 7)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: missing flags byte".into()))?;
-
-        // Bytes 8–11: Maximum Managed Object Size
-        let max_managed_obj_size = read_u32(d, base + 8)?;
-
-        // The fixed-layout fields (when io_filter_len == 0, no optional filter block,
-        // soo = size_of_offsets, sol = size_of_lengths — both 8 for our files):
-        //
-        //   8–11    Max Managed Object Size          (4 bytes)
-        //  12–19    Next Huge Object ID              (8 bytes)
-        //  20–27    v2 BTree Address for Huge Objects (soo=8)
-        //  28–35    Free space in managed blocks      (sol=8)
-        //  36–43    Address of managed block FSM      (soo=8)
-        //  44–51    Amount of managed space in heap   (sol=8)
-        //  52–59    Amount of allocated managed space (sol=8)
-        //  60–67    Offset of direct block alloc iter (sol=8)
-        //  68–75    Number of managed objects         (sol=8)
-        //  76–83    Size of huge objects              (sol=8)
-        //  84–91    Number of huge objects            (sol=8)
-        //  92–99    Size of tiny objects              (sol=8)
-        // 100–107   Number of tiny objects            (sol=8)
-        // 108–109   (reserved/unknown 2-byte field)   (2 bytes, always 0)
-        // 110–111   Table Width                        (2 bytes)
-        // 112–119   Starting Block Size                (sol=8)
-        // 120–127   Maximum Direct Block Size          (sol=8)
-        // 128–129   Maximum Heap Size (Bits)           (2 bytes)
-        // 130–131   Starting # Rows in Root Indirect Block (2 bytes)
-        // 132–139   Address of Root Block              (soo=8)
-        // 140–141   Current # Rows in Root Indirect Block (2 bytes)
-        // 142–145   Checksum                           (4 bytes)
-        //
-        // NOTE: The 2-byte field at 108-109 (value=0) is present in HDF5 files
-        // written by h5py / libhdf5 1.10+ with libver='latest'.  It is not
-        // described in the publicly-available spec excerpt but is confirmed
-        // empirically by binary analysis of h5py-generated files.
-
-        let table_width = read_u16(d, base + 110)?;
-        let starting_block_size = read_u64(d, base + 112)?;
-        let max_direct_block_size = read_u64(d, base + 120)?;
-        let max_heap_size_bits = read_u16(d, base + 128)?;
-        let root_indirect_rows = read_u16(d, base + 130)?;
-        let root_block_address = read_u64(d, base + 132)?;
-        let current_rows = read_u16(d, base + 140)?;
-
-        // Optional I/O-filter block: present only when io_filter_len > 0.  It
-        // sits immediately after "Current # Rows" (base + 142) and before the
-        // 4-byte header checksum, so it does NOT shift any of the fixed offsets
-        // read above.
-        //   base+142 .. +150 : Size of Filtered Root Direct Block (Length, sol=8)
-        //   base+150 .. +154 : I/O Filter Mask (u32)
-        //   base+154 .. +154+io_filter_len : Filter Pipeline message
-        let io_filter = if io_filter_len > 0 {
-            let filtered_root_size = read_u64(d, base + 142)?;
-            let filter_mask = read_u32(d, base + 150)?;
-            let pipe_start = base + 154;
-            let pipe_end = pipe_start.checked_add(io_filter_len).ok_or_else(|| {
-                OxiH5Error::Format("FractalHeap: filter pipeline length overflow".into())
-            })?;
-            let pipe_bytes = d.get(pipe_start..pipe_end).ok_or_else(|| {
-                OxiH5Error::Format("FractalHeap: truncated I/O filter pipeline".into())
-            })?;
-            let pipeline = crate::message::parse_filter_pipeline(pipe_bytes)?;
+        let io_filter = if filter_len > 0 {
+            let at = header_address.saturating_add(142);
+            let block = slice_at(file_data, at, 12 + u64::from(filter_len))?;
             Some(FhIoFilter {
-                filtered_root_size,
-                filter_mask,
-                pipeline,
+                filtered_root_size: uint(&block[..8]),
+                filter_mask: uint(&block[8..12]) as u32,
+                pipeline: crate::message::parse_filter_pipeline(&block[12..])?,
             })
         } else {
             None
         };
 
-        Ok(Self {
+        let heap = Self {
             file_data,
             header_address,
             heap_id_len,
-            max_managed_obj_size,
-            root_block_address,
-            starting_block_size,
-            max_direct_block_size,
-            table_width,
-            max_heap_size_bits,
-            root_indirect_rows,
-            current_rows,
-            size_of_offsets,
+            max_managed_obj_size: uint(&d[10..14]) as u32,
+            huge_index_address: uint(&d[22..30]),
+            table_width: u16_at(110),
+            starting_block_size: uint(&d[112..120]),
+            max_direct_block_size: uint(&d[120..128]),
+            max_heap_size_bits: u16_at(128),
+            root_indirect_rows: u16_at(130),
+            root_block_address: uint(&d[132..140]),
+            current_rows: u16_at(140),
             io_filter,
-        })
+            decoded: Mutex::new(None),
+            huge_index: OnceLock::new(),
+        };
+        if heap_id_len < 2
+            || heap.table_width == 0
+            || !heap.starting_block_size.is_power_of_two()
+            || !heap.max_direct_block_size.is_power_of_two()
+            || heap.max_heap_size_bits > 64
+        {
+            return Err(bad(format!("damaged header at {header_address:#x}")));
+        }
+        Ok(heap)
     }
-
-    // -----------------------------------------------------------------------
-    // Public API
-    // -----------------------------------------------------------------------
 
     /// The address this heap header was parsed from.
     pub fn header_address(&self) -> u64 {
@@ -227,8 +171,11 @@ impl<'a> FractalHeap<'a> {
     }
 
     /// Byte length of every heap ID produced by this heap.
+    ///
+    /// The file has two bytes for it, but heaps of links and attributes use IDs
+    /// of 7 and 8 bytes; a longer one than 255 is reported as 255.
     pub fn heap_id_len(&self) -> u8 {
-        self.heap_id_len
+        u8::try_from(self.heap_id_len).unwrap_or(u8::MAX)
     }
 
     /// Width of the doubling table (number of columns per row).
@@ -241,413 +188,298 @@ impl<'a> FractalHeap<'a> {
         self.root_indirect_rows
     }
 
-    /// Parse a managed-type heap ID into `(heap_offset, object_size)`.
+    /// Read the object that `heap_id` stands for, however it is stored.
     ///
-    /// The heap ID layout (when `io_filter_len == 0`) is:
-    /// ```text
-    /// Byte 0:                  version (upper 6 bits, currently 0) + type (lower 2 bits)
-    ///                          type 0 = managed, 1 = huge-indirect, 2 = huge-direct, 3 = tiny
-    /// Bytes 1..1+offset_size:  virtual heap offset (LE)
-    /// Bytes 1+offset_size..heap_id_len:  object length (LE)
-    /// ```
-    /// where:
-    /// - `offset_size = ceil(max_heap_size_bits / 8)`, minimum 1
-    /// - `length_size = heap_id_len - 1 - offset_size` (the remaining bytes)
+    /// # Errors
     ///
-    /// The `max_managed_obj_size` field from the header is NOT used to compute
-    /// `length_size`; instead, `length_size` is derived from the known `heap_id_len`
-    /// and `offset_size`.  This matches empirical analysis of h5py-generated files.
-    pub fn parse_heap_id(&self, heap_id: &[u8]) -> Result<(u64, usize), OxiH5Error> {
-        if heap_id.len() < self.heap_id_len as usize {
-            return Err(OxiH5Error::Format(format!(
-                "FractalHeap: heap ID too short ({} < {})",
-                heap_id.len(),
-                self.heap_id_len
-            )));
+    /// [`OxiH5Error::Format`] when the ID or what it leads to is damaged.
+    pub fn object(&self, heap_id: &[u8]) -> Result<Vec<u8>, OxiH5Error> {
+        let id = heap_id
+            .get(..usize::from(self.heap_id_len))
+            .ok_or_else(|| bad(format!("heap ID of {} bytes", heap_id.len())))?;
+        match (id[0] >> 6, (id[0] >> 4) & 3) {
+            (0, 0) => {
+                let (offset, size) = self.parse_heap_id(id)?;
+                self.read_object(offset, size)
+            }
+            (0, 1) => self.huge_object(&id[1..]),
+            (0, 2) => tiny_object(id),
+            (version, kind) => Err(bad(format!("heap ID of version {version}, type {kind}"))),
         }
-
-        let id_type = heap_id[0] & 0x03;
-        if id_type != 0 {
-            return Err(OxiH5Error::NotImplemented(format!(
-                "FractalHeap: heap ID type {id_type} (only managed=0 is supported)"
-            )));
-        }
-
-        // offset_size: bytes needed to encode any virtual address within the heap
-        let offset_size = (self.max_heap_size_bits as usize).div_ceil(8).max(1);
-
-        // length_size: the remainder of the ID after the type byte and offset bytes.
-        // This is the approach used by libhdf5: the heap ID is exactly heap_id_len bytes
-        // and the object-size field occupies whatever bytes remain.
-        let id_body = self.heap_id_len as usize - 1; // bytes after the type byte
-        let length_size = id_body.saturating_sub(offset_size).max(1);
-
-        if 1 + offset_size + length_size > heap_id.len() {
-            return Err(OxiH5Error::Format(format!(
-                "FractalHeap: heap ID too short for offset_size={offset_size} length_size={length_size}"
-            )));
-        }
-
-        let offset = le_bytes_to_u64(&heap_id[1..1 + offset_size]);
-        let length = le_bytes_to_usize(&heap_id[1 + offset_size..1 + offset_size + length_size]);
-
-        Ok((offset, length))
     }
 
-    /// Retrieve a managed object from the heap by its virtual heap offset and
-    /// known byte length.
+    /// Parse a managed-type heap ID into `(heap_offset, object_size)`.
     ///
-    /// For objects stored in a root direct block (the most common case for
-    /// small groups), this resolves immediately.  Root-is-indirect traversal
-    /// returns `NotImplemented`.
+    /// ```text
+    /// byte 0           version (bits 6-7, 0) and type (bits 4-5, 0 = managed)
+    /// offset           as many bytes as the heap's address space needs
+    /// length           as many bytes as the largest managed object needs
+    /// ```
+    pub fn parse_heap_id(&self, heap_id: &[u8]) -> Result<(u64, usize), OxiH5Error> {
+        let id = heap_id
+            .get(..usize::from(self.heap_id_len))
+            .ok_or_else(|| bad(format!("heap ID of {} bytes", heap_id.len())))?;
+        if id[0] >> 4 != 0 {
+            return Err(bad(format!("heap ID {:#x} is not a managed object", id[0])));
+        }
+        let offset_size = self.offset_width();
+        // The largest direct block bounds the length, unless the header has a
+        // lower limit.
+        let length_size = width_of(self.max_direct_block_size.saturating_sub(1))
+            .min(width_of(u64::from(self.max_managed_obj_size)).max(1));
+        let length_size = if self.max_managed_obj_size == 0 {
+            id.len().saturating_sub(1 + offset_size)
+        } else {
+            length_size
+        };
+        let body = id
+            .get(1..1 + offset_size + length_size)
+            .ok_or_else(|| bad(format!("heap ID of {} bytes is too short", id.len())))?;
+        let (offset, length) = body.split_at(offset_size);
+        let length = usize::try_from(uint(length)).map_err(|_| bad("object size out of range"))?;
+        Ok((uint(offset), length))
+    }
+
+    /// Read a managed object by its offset in the heap and its size.
     pub fn read_object(&self, heap_offset: u64, object_size: usize) -> Result<Vec<u8>, OxiH5Error> {
         if self.root_block_address == u64::MAX {
             return Err(OxiH5Error::NotFound("fractal heap: heap is empty".into()));
         }
+        let (block, within) = self.locate(heap_offset)?;
+        // Offsets count from the block's first byte, its header included.
+        let start = usize::try_from(within).map_err(|_| bad("offset out of range"))?;
+        let take = |bytes: &[u8]| {
+            start
+                .checked_add(object_size)
+                .and_then(|end| bytes.get(start..end))
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| {
+                    bad(format!(
+                        "object of {object_size} bytes at {within} in a block of {} bytes",
+                        bytes.len()
+                    ))
+                })
+        };
 
-        let num_direct_rows = self.num_direct_rows();
-
-        if self.current_rows == 0 || self.current_rows <= num_direct_rows {
-            // Root is a single direct block.  When the heap declares I/O filters,
-            // that root direct block is stored filtered (e.g. deflate) on disk.
-            if let Some(filt) = &self.io_filter {
-                return self.read_from_filtered_root_block(filt, heap_offset, object_size);
-            }
-            self.read_from_direct_block(self.root_block_address, heap_offset, object_size)
-        } else {
-            // Root is an indirect block.  Filtered indirect heaps store a
-            // per-block filtered size in each indirect-block entry, which is not
-            // yet decoded.
-            if self.io_filter.is_some() {
-                return Err(OxiH5Error::NotImplemented(
-                    "FractalHeap: I/O filters with an indirect root block are not yet supported"
-                        .into(),
-                ));
-            }
-            self.read_from_indirect_block(
-                self.root_block_address,
-                self.current_rows,
-                heap_offset,
-                object_size,
-            )
+        let Some(filter) = &self.io_filter else {
+            let bytes = slice_at(self.file_data, block.address, block.size)?;
+            check_direct_signature(bytes)?;
+            return take(bytes);
+        };
+        let mut decoded = self
+            .decoded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, bytes)) = decoded.as_ref().filter(|(b, _)| *b == block) {
+            return take(bytes);
         }
+        let (stored, mask) = block.filtered.unwrap_or((block.size, 0));
+        let bytes = self.unfilter(filter, block.address, stored, mask, block.size)?;
+        check_direct_signature(&bytes)?;
+        let object = take(&bytes);
+        *decoded = Some((block, bytes));
+        object
     }
 
-    /// Read an object from the *filtered* root direct block.
-    ///
-    /// The on-disk block at `root_block_address` is compressed to
-    /// `filt.filtered_root_size` bytes; inverting the filter pipeline yields the
-    /// full direct block (which begins with the "FHDB" signature), and the
-    /// object is then taken at `heap_offset` within that decompressed buffer.
-    fn read_from_filtered_root_block(
+    fn unfilter(
         &self,
-        filt: &FhIoFilter,
-        heap_offset: u64,
-        object_size: usize,
+        filter: &FhIoFilter,
+        address: u64,
+        stored: u64,
+        mask: u32,
+        size: u64,
     ) -> Result<Vec<u8>, OxiH5Error> {
-        let base = usize::try_from(self.root_block_address).map_err(|_| {
-            OxiH5Error::Corrupted("FractalHeap: root block address out of range".into())
-        })?;
-        let fsize = usize::try_from(filt.filtered_root_size).map_err(|_| {
-            OxiH5Error::Corrupted("FractalHeap: filtered root size out of range".into())
-        })?;
-        let end = base.checked_add(fsize).ok_or_else(|| {
-            OxiH5Error::Format("FractalHeap: filtered block range overflow".into())
-        })?;
-        let compressed = self.file_data.get(base..end).ok_or_else(|| {
-            OxiH5Error::Format("FractalHeap: filtered root direct block out of bounds".into())
-        })?;
-
-        // The decoded direct block has the (unfiltered) root block size.
-        let expected = usize::try_from(self.starting_block_size).map_err(|_| {
-            OxiH5Error::Corrupted("FractalHeap: starting block size out of range".into())
-        })?;
-        let block = crate::filters::apply_pipeline_sized(
-            compressed,
-            &filt.pipeline,
-            filt.filter_mask,
+        let size = usize::try_from(size).map_err(|_| bad("block size out of range"))?;
+        let bytes = crate::filters::apply_pipeline_sized(
+            slice_at(self.file_data, address, stored)?,
+            &filter.pipeline,
+            mask,
             1,
-            Some(expected),
+            Some(size),
         )?;
-
-        if block.get(0..4) != Some(b"FHDB") {
-            return Err(OxiH5Error::Format(
-                "FractalHeap: decoded filtered root block has no FHDB signature".into(),
-            ));
+        if bytes.len() < size {
+            return Err(bad(format!(
+                "{} bytes at {address:#x} after decoding, expected {size}",
+                bytes.len()
+            )));
         }
-
-        let obj_start = usize::try_from(heap_offset)
-            .map_err(|_| OxiH5Error::Format("FractalHeap: heap_offset out of range".into()))?;
-        let obj_end = obj_start
-            .checked_add(object_size)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: object size overflow".into()))?;
-        block
-            .get(obj_start..obj_end)
-            .ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "FractalHeap: object [{obj_start}, {obj_end}) out of decoded block ({} bytes)",
-                    block.len()
-                ))
-            })
-            .map(<[u8]>::to_vec)
+        Ok(bytes)
     }
 
     // -----------------------------------------------------------------------
-    // Internal helpers
+    // Huge objects
     // -----------------------------------------------------------------------
 
-    /// Number of rows in the doubling table that contain direct blocks
-    /// (i.e. rows where block_size ≤ max_direct_block_size).
-    fn num_direct_rows(&self) -> u16 {
-        let mut row = 0u16;
-        while row < 256 {
-            let size = self.block_size_for_row(row);
-            if size > self.max_direct_block_size {
-                break;
+    fn huge_object(&self, id: &[u8]) -> Result<Vec<u8>, OxiH5Error> {
+        // address 8, length 8, and with filters: mask 4, decoded size 8.
+        let entry_len = if self.io_filter.is_some() { 28 } else { 16 };
+        // The ID has the place itself when it is long enough, else a key.
+        let entry = match id.get(..entry_len) {
+            Some(entry) => entry,
+            None => {
+                let key = uint(&id[..id.len().min(8)]);
+                self.huge_entries()?
+                    .iter()
+                    .find(|r| r.len() == entry_len + 8 && uint(&r[entry_len..]) == key)
+                    .map(|r| &r[..entry_len])
+                    .ok_or_else(|| bad(format!("no huge object with ID {key}")))?
             }
-            row += 1;
+        };
+        let (address, stored) = (uint(&entry[..8]), uint(&entry[8..16]));
+        match &self.io_filter {
+            Some(filter) => {
+                let mask = uint(&entry[16..20]) as u32;
+                self.unfilter(filter, address, stored, mask, uint(&entry[20..28]))
+            }
+            None => slice_at(self.file_data, address, stored).map(<[u8]>::to_vec),
         }
-        row
+    }
+
+    fn huge_entries(&self) -> Result<&[&'a [u8]], OxiH5Error> {
+        if let Some(records) = self.huge_index.get() {
+            return Ok(records);
+        }
+        let tree = read_records(self.file_data, self.huge_index_address)?;
+        if !matches!(tree.kind, 1 | 2) {
+            return Err(bad(format!("huge object index of type {}", tree.kind)));
+        }
+        Ok(self.huge_index.get_or_init(|| tree.records))
+    }
+
+    // -----------------------------------------------------------------------
+    // Doubling table
+    // -----------------------------------------------------------------------
+
+    /// Bytes of an offset in the heap's address space, in heap IDs and in the
+    /// "Block Offset" of a block's header.
+    fn offset_width(&self) -> usize {
+        usize::from(self.max_heap_size_bits).div_ceil(8).max(1)
+    }
+
+    /// Rows of the doubling table whose blocks hold objects.
+    fn num_direct_rows(&self) -> u16 {
+        (0..64)
+            .find(|&row| self.block_size_for_row(row) > self.max_direct_block_size)
+            .unwrap_or(64)
     }
 
     /// Block size for the given row index in the doubling table.
     ///
-    /// Rows 0 and 1 both use `starting_block_size`; from row 2 onward
-    /// the size doubles with each row.
+    /// Rows 0 and 1 both use the starting block size; from row 2 onward the
+    /// size doubles with each row.
     pub fn block_size_for_row(&self, row: u16) -> u64 {
-        if row == 0 || row == 1 {
-            self.starting_block_size
-        } else {
-            // Shift by (row - 1) to preserve the "two rows at initial size" rule.
-            self.starting_block_size
-                .checked_shl((row - 1) as u32)
-                .unwrap_or(u64::MAX)
-        }
+        1u64.checked_shl(u32::from(row.saturating_sub(1)))
+            .and_then(|factor| self.starting_block_size.checked_mul(factor))
+            .unwrap_or(u64::MAX)
     }
 
-    /// Number of bytes used to encode the "Block Offset" field in FHDB and FHIB nodes.
-    ///
-    /// Per empirical analysis of h5py-generated HDF5 files, the block offset is
-    /// stored in `soo` (size_of_offsets) bytes — not in `ceil(max_heap_size_bits/8)` bytes
-    /// as the spec excerpt suggests.  Using `soo` gives the correct data-region start offset.
-    fn block_offset_size(&self) -> usize {
-        self.size_of_offsets as usize
-    }
-
-    /// Read `object_size` bytes starting at `heap_offset` from a direct block
-    /// at `block_address`.
-    fn read_from_direct_block(
-        &self,
-        block_address: u64,
-        heap_offset: u64,
-        object_size: usize,
-    ) -> Result<Vec<u8>, OxiH5Error> {
-        let base = block_address as usize;
-        let d = self.file_data;
-
-        // Signature "FHDB"
-        let sig = d.get(base..base + 4).ok_or_else(|| {
-            OxiH5Error::Format(format!("FractalHeap FHDB: truncated at {:#x}", base))
-        })?;
-        if sig != b"FHDB" {
-            return Err(OxiH5Error::Format(format!(
-                "FractalHeap FHDB: bad signature {:?} at {:#x}",
-                sig, base
-            )));
-        }
-
-        // The heap virtual address (heap_offset) is measured from the start of this
-        // direct block itself (byte 0 of the "FHDB" signature), so the object is
-        // simply at `block_address + heap_offset`.  The FHDB header (sig + version +
-        // heap_header_addr + block_offset = typically 21 bytes for soo=8) is included
-        // in the heap's address space, and heap IDs always point past it.
-        let obj_start = base
-            .checked_add(heap_offset as usize)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: heap_offset overflow".into()))?;
-        let obj_end = obj_start
-            .checked_add(object_size)
-            .ok_or_else(|| OxiH5Error::Format("FractalHeap: object size overflow".into()))?;
-
-        d.get(obj_start..obj_end)
-            .ok_or_else(|| {
-                OxiH5Error::Format(format!(
-                    "FractalHeap: object [{obj_start}, {obj_end}) out of bounds (file len {})",
-                    d.len()
-                ))
-            })
-            .map(|s| s.to_vec())
-    }
-
-    /// Traverse an indirect block (FHIB) to find the object at `target_heap_offset`.
-    ///
-    /// The FHIB byte layout (soo=8):
-    /// ```text
-    /// base + 0..4:           "FHIB" signature
-    /// base + 4:              version byte = 0
-    /// base + 5..13:          heap header address (8 bytes, soo=8)
-    /// base + 13..13+bos:     block_offset (bos = block_offset_size() bytes)
-    /// base + 13+bos:         entries begin
-    /// ```
-    /// Each entry is `soo=8` bytes (little-endian u64 address).
-    /// Rows `< num_direct_rows` are direct blocks; rows `>= num_direct_rows`
-    /// are sub-indirect blocks, and recursion is used to traverse them.
-    fn read_from_indirect_block(
-        &self,
-        block_address: u64,
-        num_rows: u16,
-        target_heap_offset: u64,
-        object_size: usize,
-    ) -> Result<Vec<u8>, OxiH5Error> {
-        let soo: usize = self.size_of_offsets as usize;
-        let base = block_address as usize;
-        let d = self.file_data;
-
-        // Validate signature.
-        let sig = d
-            .get(base..base + 4)
-            .ok_or_else(|| OxiH5Error::Format(format!("FHIB: truncated at {:#x}", base)))?;
-        if sig != b"FHIB" {
-            return Err(OxiH5Error::Format(format!(
-                "FHIB: bad signature {:?} at {:#x}",
-                sig, base
-            )));
-        }
-        // version byte at base+4 (skip)
-        // heap_header_address at base+5 (soo bytes, skip)
-        // block_offset at base+5+soo (bos bytes, skip)
-        let bos = self.block_offset_size();
-        let entries_start = base + 4 + 1 + soo + bos;
-
-        let max_direct_rows = self.num_direct_rows();
-        let tw = self.table_width as usize;
-
-        // Compute cumulative heap offset up through each row.
-        let mut cumulative: u64 = 0;
-        for row in 0..(num_rows as usize) {
-            let row_block_size = self.block_size_for_row(row as u16);
-            for col in 0..tw {
-                let entry_heap_start = cumulative.saturating_add(col as u64 * row_block_size);
-                let entry_heap_end = entry_heap_start.saturating_add(row_block_size);
-
-                if target_heap_offset >= entry_heap_start && target_heap_offset < entry_heap_end {
-                    let entry_pos = entries_start + (row * tw + col) * soo;
-                    let bytes: [u8; 8] = d
-                        .get(entry_pos..entry_pos + soo)
-                        .and_then(|b| b.try_into().ok())
-                        .ok_or_else(|| {
-                            OxiH5Error::Format(format!("FHIB: entry at {entry_pos} out of bounds"))
-                        })?;
-                    let addr = u64::from_le_bytes(bytes);
-
-                    if addr == u64::MAX {
-                        return Err(OxiH5Error::Format(
-                            "FractalHeap: target heap offset points to unallocated block".into(),
-                        ));
-                    }
-
-                    let within_block = target_heap_offset - entry_heap_start;
-
-                    if (row as u16) < max_direct_rows {
-                        // Direct block.
-                        return self.read_from_direct_block(addr, within_block, object_size);
-                    } else {
-                        // Sub-indirect block: compute its nrows from its coverage size.
-                        let sub_nrows = self.compute_indirect_nrows(row_block_size);
-                        return self.read_from_indirect_block(
-                            addr,
-                            sub_nrows,
-                            within_block,
-                            object_size,
-                        );
-                    }
-                }
-            }
-            cumulative = cumulative.saturating_add(self.table_width as u64 * row_block_size);
-        }
-
-        Err(OxiH5Error::Format(format!(
-            "FractalHeap: heap offset {target_heap_offset:#x} not found in indirect block \
-             at {block_address:#x} (num_rows={num_rows})",
-        )))
-    }
-
-    /// Given a sub-indirect block that covers `block_size` total bytes, compute
-    /// how many rows that block needs in its own doubling table.
-    ///
-    /// Finds smallest `n` such that the cumulative coverage
-    /// `sum_{r=0}^{n-1}(table_width * block_size_for_row(r)) >= block_size`.
+    /// Rows of an indirect block that covers `block_size` bytes of the heap.
     fn compute_indirect_nrows(&self, block_size: u64) -> u16 {
-        let tw = self.table_width as u64;
-        let mut cumulative: u64 = 0;
-        let mut n: u16 = 0;
-        while n < 256 {
-            cumulative = cumulative.saturating_add(tw * self.block_size_for_row(n));
-            n += 1;
-            if cumulative >= block_size {
-                break;
+        let mut covered = 0u64;
+        for row in 0..64 {
+            let blocks = u64::from(self.table_width);
+            covered = covered.saturating_add(blocks.saturating_mul(self.block_size_for_row(row)));
+            if covered >= block_size {
+                return row + 1;
             }
         }
-        n
+        64
+    }
+
+    /// The direct block that holds `heap_offset`, and the offset inside it.
+    fn locate(&self, heap_offset: u64) -> Result<(DirectBlock, u64), OxiH5Error> {
+        let filtered = self.io_filter.as_ref();
+        if self.current_rows == 0 {
+            let block = DirectBlock {
+                address: self.root_block_address,
+                size: self.starting_block_size,
+                filtered: filtered.map(|f| (f.filtered_root_size, f.filter_mask)),
+            };
+            return Ok((block, heap_offset));
+        }
+
+        let width = u64::from(self.table_width);
+        let direct_rows = self.num_direct_rows();
+        let direct_len = if filtered.is_some() { 20 } else { 8 };
+        let (mut table, mut rows, mut within) =
+            (self.root_block_address, self.current_rows, heap_offset);
+        // Every step leads to a table that covers a smaller part of the heap.
+        loop {
+            let mut row = 0;
+            while row < rows {
+                let span = width.saturating_mul(self.block_size_for_row(row));
+                if within < span {
+                    break;
+                }
+                within -= span;
+                row += 1;
+            }
+            if row >= rows {
+                return Err(bad(format!(
+                    "offset {heap_offset:#x} is beyond the table at {table:#x}"
+                )));
+            }
+            let size = self.block_size_for_row(row);
+            let index = u64::from(row) * width + within / size;
+            within %= size;
+
+            // Entries of direct blocks come first; with filters they also have
+            // the stored size and the filter mask.
+            let direct_entries = u64::from(direct_rows) * width;
+            let direct = index.min(direct_entries);
+            let entry_at =
+                13 + self.offset_width() as u64 + direct * direct_len + (index - direct) * 8;
+            let entry_len = if row < direct_rows { direct_len } else { 8 };
+            let bytes = slice_at(self.file_data, table, entry_at + entry_len)?;
+            if &bytes[..4] != b"FHIB" {
+                return Err(bad(format!(
+                    "FHIB: bad signature {:?} at {table:#x}",
+                    &bytes[..4]
+                )));
+            }
+            let entry = &bytes[bytes.len() - entry_len as usize..];
+            let address = uint(&entry[..8]);
+            if address == u64::MAX {
+                return Err(bad(format!(
+                    "offset {heap_offset:#x} is in a block that does not exist"
+                )));
+            }
+            if row < direct_rows {
+                let block = DirectBlock {
+                    address,
+                    size,
+                    filtered: filtered.map(|_| (uint(&entry[8..16]), uint(&entry[16..20]) as u32)),
+                };
+                return Ok((block, within));
+            }
+            let below = self.compute_indirect_nrows(size);
+            if below >= rows {
+                return Err(bad(format!("table at {address:#x} does not get smaller")));
+            }
+            (table, rows) = (address, below);
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Little-endian byte helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn read_u16(data: &[u8], off: usize) -> Result<u16, OxiH5Error> {
-    data.get(off..off + 2)
-        .ok_or_else(|| {
-            OxiH5Error::Format(format!(
-                "FractalHeap: read_u16 at offset {off} out of bounds"
-            ))
-        })?
-        .try_into()
-        .map(u16::from_le_bytes)
-        .map_err(|_| OxiH5Error::Format("FractalHeap: read_u16 slice".into()))
-}
-
-#[inline]
-fn read_u32(data: &[u8], off: usize) -> Result<u32, OxiH5Error> {
-    data.get(off..off + 4)
-        .ok_or_else(|| {
-            OxiH5Error::Format(format!(
-                "FractalHeap: read_u32 at offset {off} out of bounds"
-            ))
-        })?
-        .try_into()
-        .map(u32::from_le_bytes)
-        .map_err(|_| OxiH5Error::Format("FractalHeap: read_u32 slice".into()))
-}
-
-#[inline]
-fn read_u64(data: &[u8], off: usize) -> Result<u64, OxiH5Error> {
-    data.get(off..off + 8)
-        .ok_or_else(|| {
-            OxiH5Error::Format(format!(
-                "FractalHeap: read_u64 at offset {off} out of bounds"
-            ))
-        })?
-        .try_into()
-        .map(u64::from_le_bytes)
-        .map_err(|_| OxiH5Error::Format("FractalHeap: read_u64 slice".into()))
-}
-
-/// Decode up to 8 bytes as a little-endian u64.
-#[inline]
-fn le_bytes_to_u64(bytes: &[u8]) -> u64 {
-    let mut val = 0u64;
-    for (i, &b) in bytes.iter().take(8).enumerate() {
-        val |= (b as u64) << (i * 8);
+fn check_direct_signature(block: &[u8]) -> Result<(), OxiH5Error> {
+    if block.get(..4) == Some(b"FHDB") {
+        return Ok(());
     }
-    val
+    Err(bad("FHDB: bad signature of a direct block"))
 }
 
-/// Decode up to 8 bytes as a little-endian usize.
-#[inline]
-fn le_bytes_to_usize(bytes: &[u8]) -> usize {
-    le_bytes_to_u64(bytes) as usize
+/// An object inside its heap ID: `length - 1` in 4 bits, or in 12 when the ID
+/// has room for more than 16 bytes.
+fn tiny_object(id: &[u8]) -> Result<Vec<u8>, OxiH5Error> {
+    let low = usize::from(id[0] & 0x0F);
+    let (len, data) = if id.len() - 1 <= 16 {
+        (low + 1, &id[1..])
+    } else {
+        ((low << 8 | usize::from(id[1])) + 1, &id[2..])
+    };
+    data.get(..len)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| bad(format!("tiny object of {len} bytes in its heap ID")))
 }
 
 // ---------------------------------------------------------------------------
@@ -830,8 +662,8 @@ mod tests {
     fn test_parse_heap_id_non_managed_rejected() {
         let raw = make_minimal_frhp(7, 256, 4, 512, 65536, 32, 0, u64::MAX, 0);
         let heap = FractalHeap::parse(&raw, 0, 8).unwrap();
-        // Type bits = 1 → huge
-        let id = [0x01u8, 0, 0, 0, 0, 0, 0];
+        // Bits 4-5 hold the type: 1 = huge.
+        let id = [0x10u8, 0, 0, 0, 0, 0, 0];
         assert!(heap.parse_heap_id(&id).is_err());
     }
 
@@ -964,8 +796,8 @@ mod tests {
         buf[fhib_base + 4] = 0; // version
                                 // heap_hdr_addr at fhib_base+5..+13 = 0 (points to FRHP)
                                 // block_offset at fhib_base+13..21 = 0 (8 bytes)
-        let entries_start = fhib_base + 4 + 1 + soo + soo; // = fhib_base + 21
-                                                           // Row 0, col 0: fhdb_0_0_addr
+        let entries_start = fhib_base + 4 + 1 + soo + 2; // 16-bit heap: 2-byte offset
+                                                         // Row 0, col 0: fhdb_0_0_addr
         buf[entries_start..entries_start + soo].copy_from_slice(&fhdb_0_0_addr.to_le_bytes());
         // Row 0, col 1: fhdb_0_1_addr
         buf[entries_start + soo..entries_start + 2 * soo]
@@ -988,9 +820,8 @@ mod tests {
 
         let heap = FractalHeap::parse(&buf, 0, 8).expect("parse FRHP");
 
-        // Call read_from_indirect_block directly with 2 rows.
         let result = heap
-            .read_from_indirect_block(fhib_addr, 2, heap_offset, 4)
+            .read_object(heap_offset, 4)
             .expect("indirect traversal");
 
         assert_eq!(&result, &obj, "object bytes should match");

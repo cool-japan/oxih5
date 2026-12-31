@@ -36,8 +36,10 @@
 //! 2.0.0 wrote, and are exactly what `oxih5_format::link_msg::parse_link`
 //! expects to read back.
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
+use super::dense::DenseAddrs;
 use super::format::{fill_zero, write_u16_le, write_u64_le};
 
 /// Link message version.
@@ -47,6 +49,8 @@ const LINK_MSG_VERSION: u8 = 1;
 const FLAG_CREATION_ORDER: u8 = 0b0000_0100;
 /// Flag bit 3 — an explicit link type byte is present.
 const FLAG_LINK_TYPE: u8 = 0b0000_1000;
+/// `flags` bit 4: the character set of the name follows.
+const FLAG_CHARSET: u8 = 0b0001_0000;
 
 /// On-disk link type of a soft link.
 const LINK_TYPE_SOFT: u8 = 1;
@@ -149,6 +153,7 @@ impl LinkMsg {
         Ok(2 // version + flags
             + usize::from(self.value.type_byte().is_some())
             + if self.creation_order.is_some() { 8 } else { 0 }
+            + usize::from(!self.name.is_ascii())
             + width
             + self.name.len()
             + self.value.encoded_len())
@@ -160,7 +165,7 @@ impl LinkMsg {
     ///
     /// Returns `OxiH5Error::Format` if the name is too long to be counted, or
     /// if a soft/external value does not fit its 16-bit length field.
-    pub(super) fn write_body(&self, buf: &mut [u8], start: usize) -> Result<usize, OxiH5Error> {
+    pub(super) fn write_body(&self, buf: &mut dyn Buf, start: usize) -> Result<usize, OxiH5Error> {
         let body = self.body_size()?;
         fill_zero(buf, start, body);
 
@@ -172,6 +177,9 @@ impl LinkMsg {
         }
         if self.creation_order.is_some() {
             flags |= FLAG_CREATION_ORDER;
+        }
+        if !self.name.is_ascii() {
+            flags |= FLAG_CHARSET;
         }
 
         buf[start] = LINK_MSG_VERSION;
@@ -186,10 +194,11 @@ impl LinkMsg {
             write_u64_le(buf, pos, order);
             pos += 8;
         }
-        // The charset field is deliberately absent: leaving bit 4 clear means
-        // ASCII, and libhdf5 reads a name with no charset field as ASCII bytes,
-        // which for pure-ASCII names is byte-identical to what h5py writes.
-        // Non-ASCII names get an explicit UTF-8 declaration instead.
+        // A name without a charset field is ASCII; h5py leaves it out as well.
+        if !self.name.is_ascii() {
+            buf[pos] = 1; // UTF-8
+            pos += 1;
+        }
         let name_bytes = self.name.as_bytes();
         buf[pos..pos + width].copy_from_slice(&(name_bytes.len() as u64).to_le_bytes()[..width]);
         pos += width;
@@ -259,14 +268,17 @@ fn narrow_u16(what: &str, value: usize) -> Result<u16, OxiH5Error> {
 
 /// Where a new-style group keeps its links, and whether it tracks their order.
 ///
-/// A *compact* group leaves both addresses undefined and carries its links as
-/// object-header messages; a *dense* group names a fractal heap and a version-2
-/// B-tree index and carries none.
+/// A *compact* group leaves the addresses undefined and carries its links as
+/// object-header messages; a *dense* group names a fractal heap and one or two
+/// version-2 B-tree indexes and carries none.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct LinkInfo {
     /// When set, links carry creation order and the message records the next
     /// order value to hand out.
     pub(super) creation_order_tracked: bool,
+    /// When set, the message has room for the address of an index by creation
+    /// order.  Only meaningful together with `creation_order_tracked`.
+    pub(super) creation_order_indexed: bool,
     /// One past the highest creation order in use; only written when tracked.
     pub(super) max_creation_order: u64,
 }
@@ -275,39 +287,39 @@ impl LinkInfo {
     /// Unpadded body size of the Link Info message.
     pub(super) const fn body_size(&self) -> usize {
         // version + flags + [8-byte max creation order] + heap + name index
-        2 + if self.creation_order_tracked { 8 } else { 0 } + 8 + 8
+        // + [creation order index]
+        2 + if self.creation_order_tracked { 8 } else { 0 }
+            + 16
+            + if self.creation_order_indexed { 8 } else { 0 }
     }
 
     /// Write the Link Info body at `start`; returns bytes written.
     ///
-    /// `fractal_heap` and `name_index` are `u64::MAX` for a compact group.
-    /// Neither affects the message's length, which is why they arrive as
-    /// arguments rather than fields — see [`super::oh::OhAddrs`].
-    pub(super) fn write_body(
-        &self,
-        buf: &mut [u8],
-        start: usize,
-        fractal_heap: u64,
-        name_index: u64,
-    ) -> usize {
+    /// `addrs` are undefined for a compact group.  They do not affect the
+    /// message's length, which is why they arrive as an argument rather than as
+    /// fields — see [`super::oh::OhAddrs`].
+    pub(super) fn write_body(&self, buf: &mut dyn Buf, start: usize, addrs: DenseAddrs) -> usize {
         let body = self.body_size();
         fill_zero(buf, start, body);
         buf[start] = 0x00; // version 0
-                           // Bit 0 tracks creation order.  Bit 1 (a *creation-order index*, a
-                           // second version-2 B-tree of type 6) is deliberately left clear: the
-                           // order is recorded per link and preserved, without a second index
-                           // that nothing here writes.
-        buf[start + 1] = u8::from(self.creation_order_tracked);
+                           // Bit 0: creation order tracked, bit 1: and indexed.
+        buf[start + 1] =
+            u8::from(self.creation_order_tracked) | u8::from(self.creation_order_indexed) << 1;
         let mut pos = start + 2;
         if self.creation_order_tracked {
             write_u64_le(buf, pos, self.max_creation_order);
             pos += 8;
         }
-        // Per the format specification the fractal heap address precedes the
-        // name index; `parse_link_info` reads them in that order too.
-        write_u64_le(buf, pos, fractal_heap);
-        write_u64_le(buf, pos + 8, name_index);
-        pos + 16 - start
+        // First the fractal heap, then the name index, then the creation order
+        // index, in the specification as in libhdf5.
+        write_u64_le(buf, pos, addrs.heap);
+        write_u64_le(buf, pos + 8, addrs.name_index);
+        pos += 16;
+        if self.creation_order_indexed {
+            write_u64_le(buf, pos, addrs.order_index);
+            pos += 8;
+        }
+        pos - start
     }
 }
 
@@ -317,7 +329,7 @@ impl LinkInfo {
 /// and every optional field (maximum compact links, minimum dense links,
 /// estimated entry counts) is left out — exactly as libhdf5 writes it for a
 /// group created with default creation properties.
-pub(super) fn write_group_info_body(buf: &mut [u8], start: usize) -> usize {
+pub(super) fn write_group_info_body(buf: &mut dyn Buf, start: usize) -> usize {
     fill_zero(buf, start, GROUP_INFO_BODY);
     // [0] version = 0, [1] flags = 0
     GROUP_INFO_BODY
@@ -483,7 +495,7 @@ mod tests {
 
         let compact = LinkInfo::default();
         let mut buf = vec![0u8; compact.body_size()];
-        let wrote = compact.write_body(&mut buf, 0, u64::MAX, u64::MAX);
+        let wrote = compact.write_body(&mut buf, 0, DenseAddrs::default());
         assert_eq!(wrote, 18);
         // Byte-pinned against libhdf5: version 0, flags 0, two undefined addresses.
         assert_eq!(buf[0..2], [0x00, 0x00]);
@@ -493,12 +505,18 @@ mod tests {
         assert_eq!(info.fractal_heap_address, None);
         assert_eq!(info.name_index_address, None);
 
-        let dense = LinkInfo {
+        let mut dense = LinkInfo {
             creation_order_tracked: true,
+            creation_order_indexed: false,
             max_creation_order: 13,
         };
+        let addrs = DenseAddrs {
+            heap: 0x1950,
+            name_index: 0x19e2,
+            order_index: 0x1a08,
+        };
         let mut buf = vec![0u8; dense.body_size()];
-        let wrote = dense.write_body(&mut buf, 0, 0x1950, 0x19e2);
+        let wrote = dense.write_body(&mut buf, 0, addrs);
         assert_eq!(wrote, 26);
         assert_eq!(buf[1], 0x01, "creation order tracked, not indexed");
         let info = parse_link_info(&buf, &ctx).expect("parse");
@@ -506,6 +524,15 @@ mod tests {
         assert_eq!(info.creation_order_index_address, None);
         assert_eq!(info.fractal_heap_address, Some(0x1950));
         assert_eq!(info.name_index_address, Some(0x19e2));
+
+        dense.creation_order_indexed = true;
+        let mut buf = vec![0u8; dense.body_size()];
+        assert_eq!(dense.write_body(&mut buf, 0, addrs), 34);
+        assert_eq!(buf[1], 0x03, "creation order tracked and indexed");
+        let info = parse_link_info(&buf, &ctx).expect("parse");
+        assert_eq!(info.fractal_heap_address, Some(0x1950));
+        assert_eq!(info.name_index_address, Some(0x19e2));
+        assert_eq!(info.creation_order_index_address, Some(0x1a08));
     }
 
     /// The Group Info body is the two zero bytes libhdf5 writes.

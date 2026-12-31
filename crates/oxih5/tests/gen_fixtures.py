@@ -6,14 +6,15 @@ Requires: pip install h5py numpy
 Usage:
     python3 crates/oxih5/tests/gen_fixtures.py
 
-Generates:
-    crates/oxih5/tests/fixtures/nested_groups.h5
-    crates/oxih5/tests/fixtures/with_attrs.h5
+Writes files into crates/oxih5/tests/fixtures. A comment before each section
+says what its files hold. Fixtures without a section here were made by hand or
+by earlier versions of this script.
 
-IMPORTANT: libver='earliest' is required so h5py writes old-style B-tree v1
-group indices and inline attribute messages (0x000C).  Without it, h5py
-defaults to new-style fractal-heap + B-tree v2 groups which the current parser
-does not yet fully support.
+Running it changes files that are already committed, because libhdf5 stores
+times and picks addresses anew; commit only those that were meant to change.
+
+libver='earliest' makes h5py write symbol tables and version-1 object headers,
+'latest' the newer forms.
 """
 
 import os
@@ -342,5 +343,270 @@ with h5py.File(ea_path, "w", libver="latest") as f:
         maxshape=(4, 6, None),
     )
 print(f"Generated {ea_path}")
+
+# ---------------------------------------------------------------------------
+# compound_padded_{earliest,latest}.h5
+#   Records whose declared size is larger than the end of their last field, as a
+#   C struct's usually is, plus records holding variable-length strings.
+#   "earliest" encodes the types as datatype message version 1 (version 2 where
+#   an array is involved), "latest" as version 3 or later; the member layout
+#   differs between all three.
+#
+#   /pad_contig /pad_chunk /pad_gzip   {a: i4 @0, b: i1 @4}, 8 bytes per record
+#   /nested_contig /nested_chunk       {id: i4, p: pad[2], z: f8}
+#   /vlen_contig /vlen_chunk           {a: i4, s: vlen str}
+#   /vlen_gzip                         the same, shuffle + gzip
+#   /vlen_of_pad                       variable-length sequences of pad
+#   attributes "pad" and "vlen" on the root group
+# ---------------------------------------------------------------------------
+for libver in ("earliest", "latest"):
+    padded_path = os.path.join(fixtures_dir, f"compound_padded_{libver}.h5")
+    with h5py.File(padded_path, "w", libver=libver) as f:
+        pad = np.dtype(
+            {"names": ["a", "b"], "formats": ["<i4", "i1"], "offsets": [0, 4], "itemsize": 8}
+        )
+        pad_rows = np.zeros(5, pad)
+        pad_rows["a"] = [1, 2, 3, 4, 5]
+        pad_rows["b"] = [17, 18, 19, 20, 21]
+        f.create_dataset("pad_contig", data=pad_rows)
+        f.create_dataset("pad_chunk", data=pad_rows, chunks=(2,))
+        f.create_dataset("pad_gzip", data=pad_rows, chunks=(2,), compression="gzip", shuffle=True)
+
+        nested = np.dtype([("id", "<i4"), ("p", pad, (2,)), ("z", "<f8")])
+        nested_rows = np.zeros(3, nested)
+        nested_rows["id"] = [7, 8, 9]
+        nested_rows["p"]["a"] = [[1, 2], [3, 4], [5, 6]]
+        nested_rows["p"]["b"] = [[11, 12], [13, 14], [15, 16]]
+        nested_rows["z"] = [0.5, 1.5, 2.5]
+        f.create_dataset("nested_contig", data=nested_rows)
+        f.create_dataset("nested_chunk", data=nested_rows, chunks=(2,))
+
+        vlen = np.dtype([("a", "<i4"), ("s", h5py.string_dtype())])
+        vlen_rows = np.zeros(3, vlen)
+        vlen_rows["a"] = [1, 2, 3]
+        vlen_rows["s"] = ["x", "yy", "zzz"]
+        f.create_dataset("vlen_contig", data=vlen_rows)
+        f.create_dataset("vlen_chunk", data=vlen_rows, chunks=(2,))
+        f.create_dataset("vlen_gzip", data=vlen_rows, chunks=(2,), compression="gzip", shuffle=True)
+
+        seq = f.create_dataset("vlen_of_pad", (2,), dtype=h5py.vlen_dtype(pad))
+        seq[0] = pad_rows[:2]
+        seq[1] = pad_rows[2:]
+
+        f.attrs.create("pad", pad_rows)
+        f.attrs.create("vlen", vlen_rows)
+    print(f"Generated {padded_path}")
+
+# ---------------------------------------------------------------------------
+# reader_gaps_{earliest,v110}.h5, reader_gaps_raw.bin
+#   What version 0.3.0 learned to read; checked by reader_gaps_tests.rs. Both
+#   files have a user block of 512 bytes.
+#
+#   /dense           40 attributes a39..a00 = 3 * number and 60 soft links, made
+#                    in descending order with the order tracked
+#   /typed           attribute "t" whose datatype is the committed /half
+#   /never           4 elements never written, fill value 6
+#   /raw             i32 0..20, in two parts of the .bin file
+#   /so_int          big-endian i16 100 + i % 50, scale-offset
+#   /so_float        f64 i / 4, scale-offset with 2 digits; the fill value is 1
+#   /nbit            11 used bits at bit 3 of a big-endian i16, value i - 30
+#   /paged           i16 0..1100 in chunks of one element (paged fixed array)
+#   /edge            i32 0..50 in 7x3 chunks of a 10x5 dataset; in the v110 file
+#                    its partial chunks bypass the deflate filter
+#   v110 only, the virtual ones with sources in the same file:
+#   /implicit        i32 0..16 as 4x4 of at most 6x8 in 2x2 chunks, no index
+#   /virtual         4x6, fill -1: 2x3 from /part_0 at (0, 0), /part_1 at (1, 3)
+#   /numbered        unlimited rows from /part_0, /part_1, ... as f32
+# ---------------------------------------------------------------------------
+from h5py import h5d, h5p, h5s, h5t, h5z
+
+raw_values = np.arange(20, dtype="<i4").tobytes()
+with open(os.path.join(fixtures_dir, "reader_gaps_raw.bin"), "wb") as raw_file:
+    raw_file.write(b"head" + raw_values)
+for libver in ("earliest", "v110"):
+    gaps_path = os.path.join(fixtures_dir, f"reader_gaps_{libver}.h5")
+    with h5py.File(gaps_path, "w", libver=(libver, "latest"), userblock_size=512) as f:
+
+        def low_level(name, tid, shape, chunk, values, setup):
+            plist = h5p.create(h5p.DATASET_CREATE)
+            plist.set_chunk(chunk)
+            setup(plist)
+            dset = h5d.create(f.id, name, tid, h5s.create_simple(shape), plist)
+            dset.write(h5s.ALL, h5s.ALL, values)
+
+        dense = f.create_group("dense", track_order=True)
+        for i in reversed(range(40)):
+            dense.attrs[f"a{i:02}"] = np.int32(3 * i)
+        for i in reversed(range(60)):
+            dense[f"link{i:02}"] = h5py.SoftLink("/never")
+        f["half"] = np.dtype("<f2")
+        f.create_group("typed").attrs.create("t", np.float16(1.5), dtype=f["half"])
+        f.create_dataset("never", (4,), "<i4", fillvalue=6)
+        f.create_dataset(
+            "raw",
+            (20,),
+            "<i4",
+            external=[("reader_gaps_raw.bin", 4, 48), ("reader_gaps_raw.bin", 52, 32)],
+        )
+        f.create_dataset(
+            "so_int",
+            data=(100 + np.arange(60) % 50).astype(">i2"),
+            chunks=(25,),
+            scaleoffset=0,
+        )
+        f.create_dataset(
+            "so_float", data=np.arange(60) / 4, chunks=(25,), scaleoffset=2, fillvalue=1.0
+        )
+        bits = h5t.STD_I16BE.copy()
+        bits.set_precision(11)
+        bits.set_offset(3)
+        low_level(
+            b"nbit",
+            bits,
+            (60,),
+            (25,),
+            np.arange(60, dtype="i4") - 30,
+            lambda p: p.set_filter(h5z.FILTER_NBIT, h5z.FLAG_OPTIONAL),
+        )
+        f.create_dataset("paged", data=np.arange(1100, dtype="<i2"), chunks=(1,))
+
+        def edge_filters(plist):
+            plist.set_deflate(6)
+            if libver != "earliest":
+                import ctypes
+
+                set_opts = ctypes.CDLL(h5py.defs.__file__).H5Pset_chunk_opts
+                set_opts.argtypes = [ctypes.c_int64, ctypes.c_uint]
+                assert set_opts(plist.id, 2) >= 0
+
+        low_level(
+            b"edge",
+            h5t.STD_I32LE,
+            (10, 5),
+            (7, 3),
+            np.arange(50, dtype="<i4").reshape(10, 5),
+            edge_filters,
+        )
+        if libver != "earliest":
+            plist = h5p.create(h5p.DATASET_CREATE)
+            plist.set_chunk((2, 2))
+            plist.set_alloc_time(h5d.ALLOC_TIME_EARLY)
+            room = h5s.create_simple((4, 4), (6, 8))
+            implicit = h5d.create(f.id, b"implicit", h5t.STD_I32LE, room, plist)
+            implicit.write(h5s.ALL, h5s.ALL, np.arange(16, dtype="<i4").reshape(4, 4))
+            for i in range(2):
+                f[f"part_{i}"] = np.arange(6, dtype="<i4").reshape(2, 3) + 10 * i
+            layout = h5py.VirtualLayout((4, 6), "<i4")
+            layout[0:2, 0:3] = h5py.VirtualSource(".", "part_0", (2, 3))
+            layout[1:3, 3:6] = h5py.VirtualSource(".", "part_1", (2, 3))
+            f.create_virtual_dataset("virtual", layout, fillvalue=-1)
+            rows = h5s.create_simple((2, 3), (h5s.UNLIMITED, 3))
+            rows.select_hyperslab((0, 0), (h5s.UNLIMITED, 1), (2, 1), (2, 3))
+            plist = h5p.create(h5p.DATASET_CREATE)
+            plist.set_virtual(rows, b".", b"part_%b", h5s.create_simple((2, 3)))
+            space = h5s.create_simple((2, 3), (h5s.UNLIMITED, 3))
+            h5d.create(f.id, b"numbered", h5t.IEEE_F32LE, space, plist)
+    print(f"Generated {gaps_path}")
+
+# ---------------------------------------------------------------------------
+# layout_v{1,2}.h5
+#   Data layout messages of versions 1 and 2, which libhdf5 stopped writing in
+#   1.6.3 but still reads. h5py writes version 3; the two 24-byte messages are
+#   rewritten in place, and h5py checks the result.
+#
+#   /contig  i32 0..6
+#   /chunk   i32 0..10 in chunks of 4
+#   /never   3 elements never written, fill value 9
+# ---------------------------------------------------------------------------
+import struct
+
+for version in (1, 2):
+    old_path = os.path.join(fixtures_dir, f"layout_v{version}.h5")
+    with h5py.File(old_path, "w", libver="earliest") as f:
+        f["contig"] = np.arange(6, dtype="<i4")
+        f.create_dataset("chunk", data=np.arange(10, dtype="<i4"), chunks=(4,))
+        f.create_dataset("never", (3,), "<i4", fillvalue=9)
+    with open(old_path, "rb") as old_file:
+        old = bytearray(old_file.read())
+    replaced = 0
+    # Object header message: type 8, 24 bytes, flags, 3 reserved bytes, body.
+    for at in range(0, len(old) - 32, 8):
+        kind, size, _, layout, layout_class = struct.unpack_from("<HHIBB", old, at)
+        if (kind, size, layout) != (8, 24, 3):
+            continue
+        if layout_class == 1:
+            address, _ = struct.unpack_from("<QQ", old, at + 10)
+            shape = 3 if address == 2**64 - 1 else 6
+            body = struct.pack("<BBB5xQI4x", version, 1, 1, address, shape)
+        else:
+            _, address, chunk, element = struct.unpack_from("<BQII", old, at + 10)
+            body = struct.pack("<BBB5xQII", version, 2, 2, address, chunk, element)
+        assert len(body) == 24
+        old[at + 8 : at + 32] = body
+        replaced += 1
+    assert replaced == 3
+    with open(old_path, "wb") as old_file:
+        old_file.write(old)
+    with h5py.File(old_path, "r") as f:
+        assert f["contig"][...].tolist() == list(range(6))
+        assert f["chunk"][...].tolist() == list(range(10))
+        assert f["never"][...].tolist() == [9, 9, 9]
+    print(f"Generated {old_path}")
+
+# ---------------------------------------------------------------------------
+# reader_gaps_latest.h5
+#   /local            i32 0..6
+#   /same_file        virtual, all of /local; "latest" marks this file by a flag
+#   /no_parts         virtual without a mapping: 4 elements, fill value 9
+#   /raw_{lt,gt}_{u1,i2,i4,u8}   scale-offset with as many bits as the type has,
+#                     which stores the chunks unchanged: 0..10 in chunks of 4
+# ---------------------------------------------------------------------------
+latest_path = os.path.join(fixtures_dir, "reader_gaps_latest.h5")
+with h5py.File(latest_path, "w", libver="latest") as f:
+    f["local"] = np.arange(6, dtype="<i4")
+    layout = h5py.VirtualLayout((6,), "<i4")
+    layout[:] = h5py.VirtualSource(".", "local", (6,))
+    f.create_virtual_dataset("same_file", layout)
+    f.create_virtual_dataset("no_parts", h5py.VirtualLayout((4,), "<i4"), fillvalue=9)
+    for order, name in (("<", "lt"), (">", "gt")):
+        for kind in ("u1", "i2", "i4", "u8"):
+            values = np.arange(10, dtype=order + kind)
+            f.create_dataset(
+                f"raw_{name}_{kind}", data=values, chunks=(4,), scaleoffset=8 * values.itemsize
+            )
+print(f"Generated {latest_path}")
+
+# ---------------------------------------------------------------------------
+# vds_nested.h5
+#   /x0 /y0 .. /x15 /y15   8 elements 0..8 each. From level 1 on they are
+#                     virtual, and take their elements alternately from the two
+#                     of the level before. Reading each source once per part
+#                     would take 8**15 steps.
+# ---------------------------------------------------------------------------
+vds_nested_path = os.path.join(fixtures_dir, "vds_nested.h5")
+with h5py.File(vds_nested_path, "w", libver=("v110", "v110")) as f:
+    f["x0"] = f["y0"] = np.arange(8, dtype="<i4")
+    for level in range(1, 16):
+        for name in "xy":
+            layout = h5py.VirtualLayout((8,), "<i4")
+            for i in range(8):
+                source = f"{'xy'[i % 2]}{level - 1}"
+                layout[i : i + 1] = h5py.VirtualSource(".", source, (8,))[i : i + 1]
+            f.create_virtual_dataset(f"{name}{level}", layout)
+print(f"Generated {vds_nested_path}")
+
+# ---------------------------------------------------------------------------
+# free_space_{persist,page}.h5
+#   /x   i32 0..3 of at most unlimited, in chunks of 2. The file records its free
+#        space, or allocates in pages of 4096 bytes without recording it.
+# ---------------------------------------------------------------------------
+for name, options in (
+    ("persist", {"fs_strategy": "fsm", "fs_persist": True}),
+    ("page", {"fs_strategy": "page", "fs_persist": False, "fs_page_size": 4096}),
+):
+    space_path = os.path.join(fixtures_dir, f"free_space_{name}.h5")
+    with h5py.File(space_path, "w", libver="v110", **options) as f:
+        f.create_dataset("x", data=np.arange(3, dtype="<i4"), chunks=(2,), maxshape=(None,))
+    print(f"Generated {space_path}")
 
 print("Done.")

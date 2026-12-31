@@ -1,57 +1,59 @@
-//! Version-2 B-tree writer — the *link name index* of a dense group.
+//! Version-2 B-tree writer: the indexes of dense links and attributes.
 //!
-//! A dense group keeps its link messages in a fractal heap (see
-//! [`super::fractal_heap`]) and finds them again through a **type-5 version-2
-//! B-tree**: one record per link, keyed by the Jenkins lookup3 hash of the link
-//! name, carrying the heap ID that retrieves the message.
+//! The objects of a fractal heap ([`super::fractal_heap`]) are found through
+//! trees of fixed-size records. libhdf5 searches a node by bisection, so the
+//! records have to be in its order; a tree in another order lists every record
+//! and still fails to find some. The caller supplies them sorted.
 //!
-//! # Why the records must be sorted, and by what
+//! # Shape
 //!
-//! `H5B2__locate_record` **binary-searches** a node by that hash.  A tree whose
-//! records are in any other order does not fail loudly — libhdf5 simply fails
-//! to find some links, while a linear enumeration (ours, and `h5ls`) still
-//! reports every one of them.  So [`NameIndexWriter::plan`] sorts, and the sort
-//! key is the hash first and the name second, which makes the order total even
-//! for two names that collide.
+//! Records are in internal nodes as well as in leaves: a node's records
+//! separate its children. How wide the counts beside a child address are is
+//! nowhere in the file. It follows from how many records fit a node, and
+//! [`Level`] computes it as libhdf5 does.
 //!
-//! # The subset this writer emits
-//!
-//! One leaf node, no internal nodes.  A version-2 B-tree's node size is a
-//! per-tree creation parameter that the header declares and the reader obeys,
-//! so a single leaf sized to hold every record is a *legal* tree rather than a
-//! truncated one — and it is the only depth `oxih5_format::btree_v2` needs to
-//! walk, since the heap it indexes is itself capped at one direct block.
+//! The tree is built at once: it is as shallow as possible, has as few nodes as
+//! possible, and spreads the records evenly over them. That keeps every node
+//! but the root at or above the fill at which libhdf5 merges nodes, which its
+//! deletion relies on.
 //!
 //! # On-disk form
 //!
 //! ```text
-//! header "BTHD"                       leaf "BTLF"
+//! header "BTHD"                       leaf "BTLF" and internal node "BTIN"
 //!   0.. 4  signature                    0.. 4  signature
 //!   4      version = 0                  4      version = 0
-//!   5      type = 5 (link name)         5      type = 5
+//!   5      type                         5      type
 //!   6..10  node size                    6..    records
-//!  10..12  record size = 4 + heap ID    ..     metadata checksum
-//!  12..14  depth = 0
-//!  14      split percent = 100        record
-//!  15      merge percent = 40           0.. 4  name hash (lookup3)
-//!  16..24  root node address            4..    heap ID
-//!  24..26  records in the root
-//!  26..34  records in the tree
-//!  34..38  metadata checksum
+//!  10..12  record size                  ..     children (internal node only)
+//!  12..14  depth                        ..     metadata checksum
+//!  14      split percent = 100
+//!  15      merge percent = 40         child
+//!  16..24  root node address            8 bytes   address
+//!  24..26  records in the root          1-2 bytes records in the node
+//!  26..34  records in the tree          0-8 bytes records in the subtree,
+//!  34..38  metadata checksum                      unless the child is a leaf
 //! ```
 //!
-//! The checksum of each structure covers the bytes *before* it — for the leaf
-//! that is the prefix plus the records, not the whole padded node — which is
-//! what `H5B2__cache_leaf_serialize` computes.
+//! A node's checksum follows its last used byte and covers what precedes it.
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
-use super::checksum::{link_name_hash, metadata_checksum};
+use super::checksum::metadata_checksum;
 use super::format::{fill_zero, write_u16_le, write_u32_le, write_u64_le};
-use super::{check_size, narrow};
+use super::narrow;
 
-/// Version-2 B-tree type code for a group's link name index.
-const BTREE_TYPE_LINK_NAME: u8 = 5;
+/// Tree type: huge objects of a fractal heap without filters.
+pub(super) const TYPE_HUGE_OBJECTS: u8 = 1;
+/// Tree type: links by name.
+pub(super) const TYPE_LINK_NAME: u8 = 5;
+/// Tree type: links by creation order.
+pub(super) const TYPE_LINK_ORDER: u8 = 6;
+/// Tree type: attributes by name.
+pub(super) const TYPE_ATTRIBUTE_NAME: u8 = 8;
+/// Tree type: attributes by creation order.
+pub(super) const TYPE_ATTRIBUTE_ORDER: u8 = 9;
 
 /// Size of the "BTHD" header, checksum included.
 pub(super) const HEADER_SIZE: usize = 38;
@@ -59,298 +61,396 @@ pub(super) const HEADER_SIZE: usize = 38;
 /// Byte offset of the header checksum within the header.
 const HEADER_CHECKSUM_OFFSET: usize = 34;
 
-/// Bytes before the first record of a leaf node: signature, version, type.
-const LEAF_PREFIX: usize = 6;
+/// Bytes before the first record of a node: signature, version, type.
+const NODE_PREFIX: usize = 6;
 
-/// Bytes of metadata checksum at the end of a node's live region.
+/// Bytes of the checksum at the end of a node.
 const CHECKSUM_SIZE: usize = 4;
 
-/// Node size granularity; libhdf5 uses 512 for a link name index.
-const NODE_SIZE_UNIT: usize = 512;
+/// Node size libhdf5 uses for every index of links, attributes, huge objects.
+pub(super) const INDEX_NODE_SIZE: usize = 512;
 
-/// Percentage fill at which libhdf5 splits a node, as the header records it.
+/// Percentage fill at which libhdf5 splits a node.
 const SPLIT_PERCENT: u8 = 100;
-/// Percentage fill at which libhdf5 merges nodes, as the header records it.
+/// Percentage fill at which libhdf5 merges nodes.
 const MERGE_PERCENT: u8 = 40;
 
-/// One record of a link name index: the key, and what it retrieves.
-#[derive(Debug)]
-struct NameRecord {
-    /// Jenkins lookup3 of the link name — the binary-search key.
-    hash: u32,
-    /// The link name itself, only ever used to break a hash tie.
-    name: String,
-    /// Fractal-heap ID of the link message this record indexes.
-    heap_id: Vec<u8>,
+/// Bytes needed for any count up to `max`.
+fn count_width(max: u64) -> usize {
+    (u64::BITS - max.leading_zeros()).div_ceil(8).max(1) as usize
 }
 
-/// A link name index holding a fixed set of records, laid out but not placed.
-///
-/// Mirrors [`super::fractal_heap::FractalHeapWriter`]: [`NameIndexWriter::plan`]
-/// settles every size, [`NameIndexWriter::assign`] fixes the addresses, and
-/// [`NameIndexWriter::write`] emits — so the enclosing two-pass writer can
-/// reserve the tree's bytes before knowing where it goes.
+/// What a node of one depth can hold.
+#[derive(Debug, Clone, Copy)]
+struct Level {
+    /// Records in one node.
+    node_max: u64,
+    /// Records in one node and everything below it.
+    subtree_max: u64,
+    /// Bytes of a child's subtree count; 0 when the children are leaves.
+    subtree_width: usize,
+}
+
+/// One node: records `first..first + count` of the tree are in its subtree.
 #[derive(Debug)]
-pub(super) struct NameIndexWriter {
-    /// Records, sorted ascending by `(hash, name)`.
-    records: Vec<NameRecord>,
-    /// Bytes of one record: the 4-byte hash plus a heap ID.
+struct Node {
+    first: usize,
+    count: usize,
+    /// Indices of the children; empty for a leaf.
+    children: Vec<usize>,
+}
+
+impl Node {
+    /// Records in the node itself.
+    fn own_records(&self) -> usize {
+        match self.children.len() {
+            0 => self.count,
+            n => n - 1,
+        }
+    }
+}
+
+/// A tree for a fixed number of records, laid out but not placed.
+///
+/// Follows [`super::fractal_heap::FractalHeapWriter`]: plan, assign, write.
+#[derive(Debug)]
+pub(super) struct BTreeV2Writer {
+    kind: u8,
     record_size: usize,
-    /// Declared node size; a multiple of [`NODE_SIZE_UNIT`] large enough for
-    /// every record plus the leaf prefix and checksum.
     node_size: usize,
+    count: usize,
+    /// One per depth, leaves first; the last one is the root's.
+    levels: Vec<Level>,
+    /// All nodes, children before their parent, the root last.
+    nodes: Vec<Node>,
     /// Address of the "BTHD" header; 0 until assigned.
     header_addr: usize,
-    /// Address of the single "BTLF" leaf; 0 until assigned.
-    leaf_addr: usize,
 }
 
-impl NameIndexWriter {
-    /// Lay out an index over `entries`, each a `(link name, heap ID)` pair.
+impl BTreeV2Writer {
+    /// Lay out a tree of `count` records in nodes of `node_size` bytes.
     ///
     /// # Errors
     ///
-    /// Returns `OxiH5Error::Format` if the heap IDs are not all the same width
-    /// — the header declares one record size for the whole tree, and a reader
-    /// that trusts it would slice every later record at the wrong offset — or
-    /// if the tree holds more records than its 16-bit count field can express.
-    pub(super) fn plan(entries: Vec<(String, Vec<u8>)>) -> Result<Self, OxiH5Error> {
-        let heap_id_len = entries.first().map_or(0, |(_, id)| id.len());
-        if let Some((name, id)) = entries.iter().find(|(_, id)| id.len() != heap_id_len) {
-            return Err(OxiH5Error::Format(format!(
-                "internal writer error: link '{name}' has a {}-byte heap ID where the \
-                 name index declares {heap_id_len}",
-                id.len()
-            )));
+    /// Returns `OxiH5Error::Format` if a node has no room for two records and
+    /// the children around them.
+    pub(super) fn plan(
+        kind: u8,
+        record_size: usize,
+        count: usize,
+        node_size: usize,
+    ) -> Result<Self, OxiH5Error> {
+        let room = node_size.saturating_sub(NODE_PREFIX + CHECKSUM_SIZE);
+        let too_small = || {
+            OxiH5Error::Format(format!(
+                "internal writer error: B-tree records of {record_size} bytes in nodes of \
+                 {node_size} bytes"
+            ))
+        };
+        let leaf_max = room.checked_div(record_size).ok_or_else(too_small)? as u64;
+        if leaf_max < 2 {
+            return Err(too_small());
         }
-        let _: u16 = narrow("link name index record count", entries.len())?;
+        let own_width = count_width(leaf_max);
+        let mut levels = vec![Level {
+            node_max: leaf_max,
+            subtree_max: leaf_max,
+            subtree_width: 0,
+        }];
+        let mut below = levels[0];
+        while below.subtree_max < count as u64 {
+            let subtree_width = if levels.len() == 1 {
+                0
+            } else {
+                count_width(below.subtree_max)
+            };
+            let child_size = 8 + own_width + subtree_width;
+            let node_max = (room.saturating_sub(child_size) / (record_size + child_size)) as u64;
+            if node_max < 2 {
+                return Err(too_small());
+            }
+            below = Level {
+                node_max,
+                subtree_max: (node_max + 1)
+                    .saturating_mul(below.subtree_max)
+                    .saturating_add(node_max),
+                subtree_width,
+            };
+            levels.push(below);
+        }
 
-        let mut records: Vec<NameRecord> = entries
-            .into_iter()
-            .map(|(name, heap_id)| NameRecord {
-                hash: link_name_hash(&name),
-                name,
-                heap_id,
-            })
-            .collect();
-        // Hash first, name second: the tie-break keeps the order total, so the
-        // emitted bytes do not depend on the order the caller happened to use.
-        records.sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.name.cmp(&b.name)));
-
-        let record_size = 4 + heap_id_len;
-        let live = LEAF_PREFIX + records.len() * record_size + CHECKSUM_SIZE;
-        let node_size = live.div_ceil(NODE_SIZE_UNIT).max(1) * NODE_SIZE_UNIT;
-
-        Ok(Self {
-            records,
+        let mut tree = Self {
+            kind,
             record_size,
             node_size,
+            count,
+            levels,
+            nodes: Vec::new(),
             header_addr: 0,
-            leaf_addr: 0,
-        })
+        };
+        if count > 0 {
+            tree.add_node(0, count, tree.levels.len() - 1);
+        }
+        Ok(tree)
     }
 
-    /// Total bytes the index occupies: header, then the leaf node.
+    /// Add the subtree of `count` records from `first` on; returns its index.
+    fn add_node(&mut self, first: usize, count: usize, depth: usize) -> usize {
+        let mut children = Vec::new();
+        if depth > 0 {
+            // Every child but the last is followed by a record of this node.
+            let child_max = self.levels[depth - 1].subtree_max;
+            let n = (count as u64 + 1).div_ceil(child_max + 1).max(2) as usize;
+            let (each, larger) = ((count + 1) / n, (count + 1) % n);
+            let mut at = first;
+            for i in 0..n {
+                let records = each + usize::from(i < larger) - 1;
+                children.push(self.add_node(at, records, depth - 1));
+                at += records + 1;
+            }
+        }
+        self.nodes.push(Node {
+            first,
+            count,
+            children,
+        });
+        self.nodes.len() - 1
+    }
+
+    /// Total bytes the tree occupies: header, then its nodes.
     pub(super) fn bytes(&self) -> usize {
-        HEADER_SIZE + self.node_size
+        HEADER_SIZE + self.nodes.len() * self.node_size
     }
 
-    /// Place the index at `base`, header first.
+    /// Place the tree at `base`, header first.
     pub(super) fn assign(&mut self, base: usize) {
         self.header_addr = base;
-        self.leaf_addr = base + HEADER_SIZE;
     }
 
-    /// Address of the "BTHD" header — what a Link Info message points at.
+    /// Address of the "BTHD" header.
     pub(super) fn header_addr(&self) -> u64 {
         self.header_addr as u64
     }
 
-    /// Emit the header and the leaf node; returns bytes written.
+    fn node_addr(&self, index: usize) -> usize {
+        self.header_addr + HEADER_SIZE + index * self.node_size
+    }
+
+    /// Emit the tree; returns bytes written.
+    ///
+    /// `records` are all records, one after the other, in the tree's order.
     ///
     /// # Errors
     ///
-    /// Returns `OxiH5Error::Format` if a count overflows its on-disk field or
-    /// if the emitted bytes do not match what [`Self::bytes`] reserved.
-    pub(super) fn write(&self, buf: &mut [u8]) -> Result<usize, OxiH5Error> {
-        let nrecords: u16 = narrow("link name index record count", self.records.len())?;
-        let record_size: u16 = narrow("link name index record size", self.record_size)?;
-        let node_size: u32 = narrow("link name index node size", self.node_size)?;
-
-        // -- Leaf node. -------------------------------------------------------
-        let leaf = self.leaf_addr;
-        fill_zero(buf, leaf, self.node_size);
-        buf[leaf..leaf + 4].copy_from_slice(b"BTLF");
-        buf[leaf + 4] = 0x00; // version 0
-        buf[leaf + 5] = BTREE_TYPE_LINK_NAME;
-        for (i, record) in self.records.iter().enumerate() {
-            let at = leaf + LEAF_PREFIX + i * self.record_size;
-            write_u32_le(buf, at, record.hash);
-            buf[at + 4..at + 4 + record.heap_id.len()].copy_from_slice(&record.heap_id);
+    /// Returns `OxiH5Error::Format` if `records` is not of the planned length.
+    pub(super) fn write(&self, buf: &mut dyn Buf, records: &[u8]) -> Result<usize, OxiH5Error> {
+        super::check_size(
+            "B-tree records",
+            records.len(),
+            self.count * self.record_size,
+        )?;
+        let total = self.bytes();
+        fill_zero(buf, self.header_addr, total);
+        for index in 0..self.nodes.len() {
+            self.write_node(buf, index, records);
         }
-        // The checksum covers only the live prefix — signature through the last
-        // record — and is written immediately after it, never at the node's end.
-        let live = LEAF_PREFIX + self.records.len() * self.record_size;
-        let leaf_checksum = metadata_checksum(&buf[leaf..leaf + live]);
-        write_u32_le(buf, leaf + live, leaf_checksum);
 
-        // -- Header. ----------------------------------------------------------
+        let (root, root_records) = match self.nodes.last() {
+            Some(node) => (
+                self.node_addr(self.nodes.len() - 1) as u64,
+                node.own_records(),
+            ),
+            None => (u64::MAX, 0),
+        };
         let base = self.header_addr;
-        fill_zero(buf, base, HEADER_SIZE);
         buf[base..base + 4].copy_from_slice(b"BTHD");
-        buf[base + 4] = 0x00; // version 0
-        buf[base + 5] = BTREE_TYPE_LINK_NAME;
-        write_u32_le(buf, base + 6, node_size);
-        write_u16_le(buf, base + 10, record_size);
-        write_u16_le(buf, base + 12, 0); // depth: a single leaf is the root
+        buf[base + 5] = self.kind;
+        write_u32_le(buf, base + 6, narrow("B-tree node size", self.node_size)?);
+        write_u16_le(
+            buf,
+            base + 10,
+            narrow("B-tree record size", self.record_size)?,
+        );
+        write_u16_le(
+            buf,
+            base + 12,
+            narrow("B-tree depth", self.levels.len() - 1)?,
+        );
         buf[base + 14] = SPLIT_PERCENT;
         buf[base + 15] = MERGE_PERCENT;
-        write_u64_le(buf, base + 16, leaf as u64);
-        write_u16_le(buf, base + 24, nrecords);
-        write_u64_le(buf, base + 26, u64::from(nrecords));
-        let header_checksum = metadata_checksum(&buf[base..base + HEADER_CHECKSUM_OFFSET]);
-        write_u32_le(buf, base + HEADER_CHECKSUM_OFFSET, header_checksum);
+        write_u64_le(buf, base + 16, root);
+        write_u16_le(buf, base + 24, narrow("B-tree root records", root_records)?);
+        write_u64_le(buf, base + 26, self.count as u64);
+        let checksum = metadata_checksum(&buf[base..base + HEADER_CHECKSUM_OFFSET]);
+        write_u32_le(buf, base + HEADER_CHECKSUM_OFFSET, checksum);
+        Ok(total)
+    }
 
-        let wrote = self.bytes();
-        check_size("link name index", leaf + self.node_size - base, wrote)?;
-        Ok(wrote)
+    fn write_node(&self, buf: &mut dyn Buf, index: usize, records: &[u8]) {
+        let node = &self.nodes[index];
+        let base = self.node_addr(index);
+        let size = self.record_size;
+        let leaf = node.children.is_empty();
+        buf[base..base + 4].copy_from_slice(if leaf { b"BTLF" } else { b"BTIN" });
+        buf[base + 5] = self.kind;
+        let mut at = base + NODE_PREFIX;
+        if leaf {
+            let bytes = &records[node.first * size..(node.first + node.count) * size];
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        } else {
+            for &child in &node.children[..node.children.len() - 1] {
+                let child = &self.nodes[child];
+                let separator = child.first + child.count;
+                buf[at..at + size]
+                    .copy_from_slice(&records[separator * size..(separator + 1) * size]);
+                at += size;
+            }
+            let own_width = count_width(self.levels[0].node_max);
+            let subtree_width = self.subtree_width(node);
+            for &child in &node.children {
+                write_u64_le(buf, at, self.node_addr(child) as u64);
+                at += 8;
+                let child = &self.nodes[child];
+                for (value, width) in [
+                    (child.own_records(), own_width),
+                    (child.count, subtree_width),
+                ] {
+                    buf[at..at + width].copy_from_slice(&(value as u64).to_le_bytes()[..width]);
+                    at += width;
+                }
+            }
+        }
+        let checksum = metadata_checksum(&buf[base..at]);
+        write_u32_le(buf, at, checksum);
+    }
+
+    /// Bytes of the subtree counts in an internal node.
+    fn subtree_width(&self, node: &Node) -> usize {
+        // All leaves are at one depth, so the way down the first child tells it.
+        let mut depth = 0;
+        let mut node = node;
+        while let Some(&child) = node.children.first() {
+            depth += 1;
+            node = &self.nodes[child];
+        }
+        self.levels[depth].subtree_width
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxih5_format::btree_v2::parse_name_index;
+    use oxih5_format::btree_v2_walk::read_records;
 
-    fn entries(names: &[&str]) -> Vec<(String, Vec<u8>)> {
-        names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                (
-                    (*name).to_string(),
-                    vec![0x00, i as u8, 0, 0, 0, 0x0f, 0x00],
-                )
+    /// The record sizes of types 5, 6, 8, 9 and 1.
+    const KINDS: [(u8, usize); 5] = [
+        (TYPE_LINK_NAME, 11),
+        (TYPE_LINK_ORDER, 15),
+        (TYPE_ATTRIBUTE_NAME, 17),
+        (TYPE_ATTRIBUTE_ORDER, 13),
+        (TYPE_HUGE_OBJECTS, 24),
+    ];
+
+    fn records(count: usize, size: usize) -> Vec<u8> {
+        (0..count)
+            .flat_map(|i| {
+                let mut record = vec![0u8; size];
+                record[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                record
             })
             .collect()
     }
 
-    /// Every heap ID must come back out of the reader that walks a name index.
-    #[test]
-    fn heap_ids_round_trip_through_the_reader() {
-        let source = entries(&["ext", "ds00", "ds01", "ds02", "alpha", "zeta"]);
-        let mut index = NameIndexWriter::plan(source.clone()).expect("plan");
-        index.assign(0x800);
-        let mut buf = vec![0u8; 0x800 + index.bytes()];
-        assert_eq!(index.write(&mut buf).expect("write"), index.bytes());
-
-        let mut got = parse_name_index(&buf, 0x800, 7).expect("parse");
-        let mut want: Vec<Vec<u8>> = source.into_iter().map(|(_, id)| id).collect();
-        got.sort_unstable();
-        want.sort_unstable();
-        assert_eq!(got, want);
+    fn written(kind: u8, size: usize, count: usize) -> (BTreeV2Writer, Vec<u8>) {
+        let mut tree = BTreeV2Writer::plan(kind, size, count, INDEX_NODE_SIZE).expect("plan");
+        tree.assign(0x40);
+        let mut buf = vec![0xAAu8; 0x40 + tree.bytes()];
+        let wrote = tree.write(&mut buf, &records(count, size)).expect("write");
+        assert_eq!(wrote, tree.bytes());
+        (tree, buf)
     }
 
-    /// Records must ascend by name hash, because libhdf5 binary-searches them.
     #[test]
-    fn records_ascend_by_name_hash() {
-        let index = NameIndexWriter::plan(entries(&[
-            "zeta", "alpha", "ds07", "ds00", "middle", "ds11",
-        ]))
-        .expect("plan");
-        let hashes: Vec<u32> = index.records.iter().map(|r| r.hash).collect();
-        let mut sorted = hashes.clone();
-        sorted.sort_unstable();
-        assert_eq!(hashes, sorted, "records must be in ascending hash order");
-        // And the hashes are the ones libhdf5 computed for these very names.
-        let ds07 = index
-            .records
-            .iter()
-            .find(|r| r.name == "ds07")
-            .expect("ds07");
-        assert_eq!(ds07.hash, 0x0613_6c62);
+    fn trees_of_every_depth_round_trip_through_the_reader() {
+        for (kind, size) in KINDS {
+            for count in [0, 1, 2, 20, 45, 46, 47, 500, 5000, 40_000] {
+                let (_, buf) = written(kind, size, count);
+                let got = read_records(&buf, 0x40).expect("read");
+                assert_eq!((got.kind, got.records.len()), (kind, count));
+                let want = records(count, size);
+                assert!(got.records.iter().copied().eq(want.chunks_exact(size)));
+            }
+        }
     }
 
-    /// The header's declared geometry must match the leaf the writer emitted,
-    /// and the checksum must be the one libhdf5 would compute over the *live*
-    /// region only — the reader verifies neither, so this test has to.
+    /// libhdf5's deletion merges a node when its count reaches the merge limit,
+    /// so none may start below it; and none may be over-full.
+    #[test]
+    fn every_node_but_the_root_is_between_the_merge_limit_and_full() {
+        fn check(tree: &BTreeV2Writer, index: usize, depth: usize, root: bool) {
+            let node = &tree.nodes[index];
+            let max = tree.levels[depth].node_max as usize;
+            let own = node.own_records();
+            let min = if root { 1 } else { max * 40 / 100 };
+            assert!(
+                (min..=max).contains(&own),
+                "{} records of {} bytes: node of depth {depth} with {own} of {max}",
+                tree.count,
+                tree.record_size
+            );
+            assert_eq!(node.children.is_empty(), depth == 0);
+            for &child in &node.children {
+                check(tree, child, depth - 1, false);
+            }
+        }
+        for (kind, size) in KINDS {
+            let counts = (1..3000).chain((3000..200_000).step_by(997));
+            for count in counts {
+                let tree = BTreeV2Writer::plan(kind, size, count, INDEX_NODE_SIZE).expect("plan");
+                check(&tree, tree.nodes.len() - 1, tree.levels.len() - 1, true);
+            }
+        }
+    }
+
+    /// What libhdf5 2.0.0 wrote for a link name index: 45 records fill a leaf,
+    /// and a tree of 5000 has depth 2, of 40000 depth 3.
+    #[test]
+    fn the_depth_is_the_one_libhdf5_reaches() {
+        for (count, depth) in [
+            (45, 0),
+            (46, 1),
+            (100, 1),
+            (1000, 1),
+            (5000, 2),
+            (40_000, 3),
+        ] {
+            let (_, buf) = written(TYPE_LINK_NAME, 11, count);
+            assert_eq!(u16::from_le_bytes([buf[0x4c], buf[0x4d]]), depth, "{count}");
+        }
+    }
+
     #[test]
     fn header_geometry_and_checksums_match_libhdf5() {
-        let mut index = NameIndexWriter::plan(entries(&["a", "b", "c"])).expect("plan");
-        index.assign(0x40);
-        let mut buf = vec![0u8; 0x40 + index.bytes()];
-        index.write(&mut buf).expect("write");
-
-        assert_eq!(&buf[0x40..0x44], b"BTHD");
-        assert_eq!(buf[0x45], 5, "type 5 = link name index");
-        assert_eq!(
-            u32::from_le_bytes(buf[0x46..0x4a].try_into().expect("4 bytes")) as usize,
-            NODE_SIZE_UNIT
-        );
-        assert_eq!(u16::from_le_bytes([buf[0x4a], buf[0x4b]]), 11, "4 + 7");
-        assert_eq!(u16::from_le_bytes([buf[0x4c], buf[0x4d]]), 0, "depth");
-        assert_eq!(buf[0x4e], SPLIT_PERCENT);
-        assert_eq!(buf[0x4f], MERGE_PERCENT);
-        assert_eq!(u16::from_le_bytes([buf[0x58], buf[0x59]]), 3, "root nrec");
-
-        let header = &buf[0x40..0x40 + HEADER_SIZE];
-        assert_eq!(
-            u32::from_le_bytes(
-                header[HEADER_CHECKSUM_OFFSET..HEADER_CHECKSUM_OFFSET + 4]
-                    .try_into()
-                    .expect("4 bytes")
-            ),
-            metadata_checksum(&header[..HEADER_CHECKSUM_OFFSET])
-        );
-
-        let leaf = 0x40 + HEADER_SIZE;
-        let live = LEAF_PREFIX + 3 * 11;
-        assert_eq!(
-            u32::from_le_bytes(
-                buf[leaf + live..leaf + live + 4]
-                    .try_into()
-                    .expect("4 bytes")
-            ),
-            metadata_checksum(&buf[leaf..leaf + live])
-        );
+        let (_, buf) = written(TYPE_LINK_NAME, 11, 3);
+        assert_eq!(&buf[0x40..0x46], b"BTHD\0\x05");
+        assert_eq!(buf[0x46..0x4a], 512u32.to_le_bytes());
+        assert_eq!(buf[0x4a..0x50], [11, 0, 0, 0, SPLIT_PERCENT, MERGE_PERCENT]);
+        assert_eq!(buf[0x58..0x5a], 3u16.to_le_bytes(), "records in the root");
+        assert_eq!(buf[0x5a..0x62], 3u64.to_le_bytes(), "records in the tree");
+        let checksum = |range: std::ops::Range<usize>| metadata_checksum(&buf[range]).to_le_bytes();
+        assert_eq!(buf[0x62..0x66], checksum(0x40..0x62));
+        let end = 0x66 + NODE_PREFIX + 33;
+        assert_eq!(buf[end..end + 4], checksum(0x66..end));
+        assert!(buf[end + 4..].iter().all(|&b| b == 0));
     }
 
-    /// A leaf grows past one node-size unit rather than overrunning it.
     #[test]
-    fn the_node_grows_to_hold_every_record() {
-        let names: Vec<String> = (0..100).map(|i| format!("link{i:04}")).collect();
-        let index = NameIndexWriter::plan(
-            names
-                .iter()
-                .map(|n| (n.clone(), vec![0u8; 7]))
-                .collect::<Vec<_>>(),
-        )
-        .expect("plan");
-        assert!(index.node_size >= LEAF_PREFIX + 100 * 11 + CHECKSUM_SIZE);
-        assert_eq!(index.node_size % NODE_SIZE_UNIT, 0);
-    }
-
-    /// Ragged heap IDs would desynchronise every record after the first.
-    #[test]
-    fn mismatched_heap_id_widths_are_rejected() {
-        let err = NameIndexWriter::plan(vec![
-            ("a".to_string(), vec![0u8; 7]),
-            ("b".to_string(), vec![0u8; 8]),
-        ])
-        .expect_err("must reject");
-        assert!(format!("{err}").contains("heap ID"), "{err}");
-    }
-
-    /// An empty index is a valid, walkable tree with no records.
-    #[test]
-    fn an_empty_index_is_still_walkable() {
-        let mut index = NameIndexWriter::plan(Vec::new()).expect("plan");
-        index.assign(0x20);
-        let mut buf = vec![0u8; 0x20 + index.bytes()];
-        index.write(&mut buf).expect("write");
-        assert_eq!(
-            parse_name_index(&buf, 0x20, 0).expect("parse"),
-            Vec::<Vec<u8>>::new()
-        );
+    fn records_that_differ_from_the_plan_are_refused() {
+        let tree = BTreeV2Writer::plan(TYPE_LINK_NAME, 11, 3, INDEX_NODE_SIZE).expect("plan");
+        let mut buf = vec![0u8; tree.bytes()];
+        assert!(tree.write(&mut buf, &[0; 22]).is_err());
+        assert!(BTreeV2Writer::plan(TYPE_LINK_NAME, 400, 3, INDEX_NODE_SIZE).is_err());
+        assert!(BTreeV2Writer::plan(TYPE_LINK_NAME, 0, 3, INDEX_NODE_SIZE).is_err());
     }
 }

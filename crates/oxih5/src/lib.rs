@@ -2,7 +2,7 @@
 //! # OxiH5 — Pure-Rust HDF5 reader/writer (no libhdf5 FFI)
 //!
 //! Open an HDF5 file with [`open`] and read datasets by path, or build a new
-//! file with [`FileWriter`].
+//! file with [`FileWriter`]. [`FileEditor`] changes an existing file.
 //!
 //! ## Write then read a dataset
 //!
@@ -45,12 +45,15 @@
 //! # Ok::<(), oxih5::OxiH5Error>(())
 //! ```
 
-pub use oxih5_core::{Attribute, ByteOrder, Dataset, Dtype, OxiH5Error};
-pub use oxih5_format::values::Value;
+pub use oxih5_core::{
+    Attribute, ByteOrder, Charset, CompoundField, Dataset, Dtype, OxiH5Error, RefType,
+};
+pub use oxih5_format::values::{RegionSelection, Value};
+pub use oxih5_format::vds::{VdsEntry, VdsSelection, UNLIMITED as VDS_UNLIMITED};
 pub use oxih5_format::{DimSelection, Hyperslab};
 
 mod write;
-pub use write::{FileWriter, NumericValues};
+pub use write::{FileWriter, NumericValues, ScaleOffset, SzipCoding, WriteValue};
 
 mod attr_view;
 pub use attr_view::AttrView;
@@ -71,8 +74,14 @@ pub use inplace::{
     write_dataset_in_place_u32, write_dataset_in_place_u64, write_dataset_in_place_u8, DataExtent,
 };
 
+mod convert;
+mod edit;
+pub use edit::FileEditor;
+mod dataset_info;
 mod reader;
-mod slicing;
+mod virtual_dataset;
+
+pub use dataset_info::{ChunkLocation, DatasetInfo, StorageLayout};
 
 use oxih5_format::ChunkIndexCache;
 
@@ -94,38 +103,87 @@ pub enum ObjectKind {
 // FileData — backing-store abstraction
 // ---------------------------------------------------------------------------
 
-/// Backing store for an open HDF5 file.
+/// The bytes of an open HDF5 file, from its superblock on.
 ///
-/// `Heap` holds the entire file in a `Vec<u8>` (the original behaviour);
-/// `Mapped` memory-maps the file so the OS pages in only the touched regions.
-///
-/// Both variants implement `Deref<Target = [u8]>` so all parsing code works
-/// identically regardless of which variant is active.
+/// A file can start with a "user block" of 512 bytes or a larger power of two
+/// that belongs to somebody else. All addresses in the file count from the
+/// superblock, so the block is left out here.
 #[derive(Clone)]
-pub(crate) enum FileData {
-    /// File bytes held in a heap-allocated vector.
+pub(crate) struct FileData {
+    store: Store,
+    /// Bytes before the superblock.
+    start: usize,
+}
+
+#[derive(Clone)]
+enum Store {
+    /// The whole file in memory.
     Heap(std::sync::Arc<Vec<u8>>),
-    /// File bytes backed by a read-only memory mapping.
+    /// A read-only memory mapping, so that only what is read gets loaded.
     Mapped(std::sync::Arc<memmap2::Mmap>),
+}
+
+impl FileData {
+    pub(crate) fn from_vec(data: Vec<u8>) -> Self {
+        let start = superblock_offset(&data);
+        FileData {
+            store: Store::Heap(std::sync::Arc::new(data)),
+            start,
+        }
+    }
+
+    pub(crate) fn from_map(map: memmap2::Mmap) -> Self {
+        let start = superblock_offset(&map);
+        FileData {
+            store: Store::Mapped(std::sync::Arc::new(map)),
+            start,
+        }
+    }
+
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.store, Store::Mapped(_))
+    }
+
+    /// Length of the user block, 0 when there is none.
+    pub(crate) fn user_block_size(&self) -> u64 {
+        self.start as u64
+    }
+}
+
+/// Where the superblock is: at the start, or at 512 or a power of two above it.
+/// Without a superblock the answer is 0, and parsing reports what is there.
+fn superblock_offset(data: &[u8]) -> usize {
+    let found = |&at: &usize| {
+        data.get(at..)
+            .is_some_and(|d| d.starts_with(&oxih5_format::superblock::HDF5_SIGNATURE))
+    };
+    std::iter::once(0)
+        .chain(std::iter::successors(Some(512usize), |at| {
+            at.checked_mul(2)
+        }))
+        .take_while(|&at| at < data.len())
+        .find(found)
+        .unwrap_or(0)
 }
 
 impl std::ops::Deref for FileData {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        match self {
-            FileData::Heap(v) => v.as_slice(),
-            FileData::Mapped(m) => m.as_ref(),
+        match &self.store {
+            Store::Heap(v) => &v[self.start..],
+            Store::Mapped(m) => &m[self.start..],
         }
     }
 }
 
 impl std::fmt::Debug for FileData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FileData::Heap(v) => write!(f, "Heap({}b)", v.len()),
-            FileData::Mapped(m) => write!(f, "Mapped({}b)", m.len()),
-        }
+        let kind = match &self.store {
+            Store::Heap(_) => "Heap",
+            Store::Mapped(_) => "Mapped",
+        };
+        write!(f, "{kind}({}b)", self.len())
     }
 }
 
@@ -142,9 +200,12 @@ pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<File, OxiH5Error> {
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let data = std::fs::read(path)?;
     Ok(File {
-        data: FileData::Heap(std::sync::Arc::new(data)),
+        data: FileData::from_vec(data),
         source_dir,
         chunk_cache: ChunkIndexCache::new(),
+        nesting: 0,
+        origin: None,
+        external_data: file::ExternalData::Beside,
     })
 }
 
@@ -159,23 +220,13 @@ pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<File, OxiH5Error> {
 /// mapping is live would violate the safety contract of `memmap2::Mmap::map`;
 /// only use this function when the file will not be modified for the lifetime
 /// of the returned `File` handle.
-#[allow(unsafe_code)]
 pub fn open_mmap<P: AsRef<std::path::Path>>(path: P) -> Result<File, OxiH5Error> {
     let path = path.as_ref();
     let source_dir = path
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let file = std::fs::File::open(path)?;
-    // SAFETY: the file is opened read-only and we do not mutate the mapped
-    // region anywhere in this library.  The caller must not truncate or write
-    // to the file for the lifetime of the returned `File`.
-    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(OxiH5Error::Io)?;
-    Ok(File {
-        data: FileData::Mapped(std::sync::Arc::new(mmap)),
-        source_dir,
-        chunk_cache: ChunkIndexCache::new(),
-    })
+    Ok(File::map(&std::fs::File::open(path)?)?.with_source_dir(source_dir))
 }
 
 /// Read a single dataset by name from an HDF5 file (one-shot convenience wrapper).
@@ -234,7 +285,7 @@ pub use oxih5_format::superblock::{BtreeKValues, SuperblockExtension};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::links::{resolve_path_to_header, GroupRef, VisitedLinks};
+    use crate::links::{resolve_path_target, GroupRef, Target, VisitedLinks};
 
     // -----------------------------------------------------------------------
     // Superblock extension: File-level accessor
@@ -373,11 +424,11 @@ mod tests {
         // Pre-insert the pair to simulate having already been here.
         visited.insert((base.header, "cyclic".to_string()));
 
-        let result = resolve_path_to_header(&file_data, base, "cyclic", &mut visited);
+        let result = resolve_path_target(&file_data, base, "cyclic", &mut visited);
         assert!(result.is_err(), "expected cycle-detection error, got Ok");
         let err_str = match result {
             Err(e) => e.to_string(),
-            Ok(addr) => panic!("expected an error, got address {addr}"),
+            Ok(addr) => panic!("expected an error, got {addr:?}"),
         };
         assert!(
             err_str.contains("cycle"),
@@ -398,9 +449,9 @@ mod tests {
         // guard lets it through and resolution proceeds (and then fails on the
         // bogus file bytes, which is a *different* error).
         let other = GroupRef::new(99, None);
-        let err = match resolve_path_to_header(&file_data, other, "inner", &mut visited) {
+        let err = match resolve_path_target(&file_data, other, "inner", &mut visited) {
             Err(e) => e.to_string(),
-            Ok(addr) => panic!("expected an error from the dummy file, got address {addr}"),
+            Ok(addr) => panic!("expected an error from the dummy file, got {addr:?}"),
         };
         assert!(
             !err.contains("cycle"),
@@ -416,7 +467,10 @@ mod tests {
         let file_data = vec![0u8; 64];
         let mut visited = VisitedLinks::new();
         let base = GroupRef::new(42, None);
-        let result = resolve_path_to_header(&file_data, base, "", &mut visited);
-        assert_eq!(result.expect("empty path resolves to the base group"), 42);
+        let result = resolve_path_target(&file_data, base, "", &mut visited);
+        assert_eq!(
+            result.expect("empty path resolves to the base group"),
+            Target::Local(42)
+        );
     }
 }

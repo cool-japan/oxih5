@@ -435,29 +435,25 @@ fn set_chunking_validates_and_leaves_no_trace() {
     );
 }
 
-/// Filters refuse a scalar and a vlen-string dataset, with reasons — the two
+/// Filters refuse a scalar and a compact dataset, with reasons — the two
 /// shapes that have no chunked form.
 #[test]
-fn filters_refuse_scalar_and_vlen() {
+fn filters_refuse_scalar_and_compact() {
     let mut w = FileWriter::new();
     w.write_dataset_f64("scalar", &[1.0], &[]).unwrap();
-    w.create_vlen_string_dataset("labels", &["a", "b"]).unwrap();
+    w.write_dataset_f64("compact", &[1.0], &[1]).unwrap();
+    w.set_compact("compact").unwrap();
 
-    for (path, is_vlen) in [("scalar", false), ("labels", true)] {
-        let needle = if is_vlen {
-            "global-heap references"
-        } else {
-            "scalar"
-        };
-        for setter in ["shuffle", "fletcher32", "chunking", "deflate"] {
-            let err = match setter {
-                "shuffle" => w.set_shuffle(path).unwrap_err(),
-                "fletcher32" => w.set_fletcher32(path).unwrap_err(),
-                "chunking" => w.set_chunking(path, &[1]).unwrap_err(),
-                _ => w.set_deflate(path, 6).unwrap_err(),
-            };
+    for path in ["scalar", "compact"] {
+        for (setter, result) in [
+            ("shuffle", w.set_shuffle(path)),
+            ("fletcher32", w.set_fletcher32(path)),
+            ("chunking", w.set_chunking(path, &[1])),
+            ("deflate", w.set_deflate(path, 6)),
+        ] {
+            let err = result.unwrap_err().to_string();
             assert!(
-                format!("{err}").contains(needle),
+                err.contains(&format!("a {path}")),
                 "{setter} on {path}: {err}"
             );
         }

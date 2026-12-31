@@ -1,38 +1,37 @@
-//! Structured datatype encoders — the classes an [`ElemType`] cannot name.
+//! Datatype message bodies for every class the reader can represent.
 //!
-//! [`super::elem::ElemType`] is a closed, `Copy` set: eleven numeric families in
-//! two byte orders, a fixed string, a vlen string, a boolean.  Every one of them
-//! has a fixed-size datatype message, which is what lets the writer's two passes
-//! size a dataset header without allocating.
+//! [`super::elem::ElemType`] is a closed, `Copy` set of types whose datatype
+//! message has a fixed size.  Every other type — compound, variable-length,
+//! array, enumeration, opaque, bitfield, reference, integers of odd widths, and
+//! any nesting of these — is encoded here, once, when the dataset or attribute
+//! is declared: [`encode_dtype`] turns an [`oxih5_core::Dtype`] into an
+//! [`EncodedDtype`], whose bytes the object header then copies.
 //!
-//! The five classes here — **compound** (6), **variable-length sequence** (9
-//! subtype 0), **array** (10), **opaque** (5) and **bitfield** (4) — are not
-//! like that: their message length depends on member names, dimension counts and
-//! tag strings.  Rather than making `ElemType` variable-length (and non-`Copy`,
-//! which would ripple through chunk geometry, the filter pipeline and the
-//! payload builder), a dataset may carry an [`EncodedDtype`]: a datatype message
-//! body encoded **once**, up front, together with the element stride that body
-//! declares.  The object header then emits those bytes verbatim.
+//! # Versions
 //!
-//! Every encoder here produces the **version-1** form of its class — that is
-//! the form `oxih5_format::datatype` decodes and the form libhdf5 accepts from
-//! any writer — with one exception it does not get to make: the **array** class
-//! was introduced *with* datatype message version 2 and libhdf5 rejects an
-//! older one outright, so [`array`] emits version 2 and says so.
+//! A datatype message carries a version in *each* nested type.  The array class
+//! came with version 2 and has no older form; everything else is written as
+//! version 1, which every libhdf5 reads.  libhdf5 does not mix the two freely,
+//! and this module follows it:
 //!
-//! Version 1 spells a compound member's now-obsolete array dimensions out in
-//! full (28 bytes per member that are always zero) — see [`MEMBER_DIM_BLOCK`] —
-//! which is what h5py's own `H5Tencode` output for a record dtype shows.
+//! * an array is version 2, its base type stays as it is;
+//! * a sequence has the version of its base type;
+//! * a compound has the highest version of its members, and its compound, enum,
+//!   sequence and array members, at any depth, are raised to that version.
 //!
-//! Nested base types are written in their **natural** (unpadded) length by
-//! [`write_nested_datatype_body`], because every reader advances by a nested
-//! type's consumed length rather than by an 8-byte grid.
+//! Atomic types stay at version 1.  Version 1 of a compound describes each
+//! member with a block of obsolete array dimensions ([`MEMBER_DIM_BLOCK`]),
+//! which version 2 leaves out.
+//!
+//! Nested types are written in their natural, unpadded length: a reader
+//! advances by the length a type consumes, not on an 8-byte grid.
 
-use oxih5_core::{ByteOrder, CompoundField, Dtype, OxiH5Error};
+use std::collections::HashSet;
 
-use super::elem::{dtype_to_elem_type, write_nested_datatype_body, ElemType, VLEN_REF_SIZE};
-use super::format::{write_u16_le, write_u32_le};
-use super::{check_size, narrow, pad8};
+use oxih5_core::{ByteOrder, Charset, CompoundField, Dtype, OxiH5Error, RefType};
+
+use super::elem::{dtype_to_elem_type, write_nested_datatype_body, VLEN_REF_SIZE};
+use super::{narrow, pad8};
 
 /// Bytes of obsolete per-member array description in a version-1 compound:
 /// dimensionality (1), reserved (3), permutation (4), reserved (4), and four
@@ -41,27 +40,29 @@ const MEMBER_DIM_BLOCK: usize = 28;
 
 /// Fixed prefix of every datatype message body: class/version, three bit-field
 /// bytes, and the element size.
+#[cfg(test)]
 const DT_PREFIX: usize = 8;
 
-/// Largest number of members a version-1 compound's 24-bit count can express.
-const MAX_COMPOUND_MEMBERS: usize = (1 << 24) - 1;
+/// Largest number of members a 24-bit count can express.
+const MAX_MEMBERS: usize = (1 << 24) - 1;
 
-/// Datatype message version an array (class 10) is encoded with.
-///
-/// The array class arrived *with* version 2 and libhdf5 rejects anything older
-/// as "bad version number for datatype message"; the other classes here are all
-/// version 1.
+/// Datatype message version the array class was introduced with.
 const ARRAY_DT_VERSION: u8 = 2;
 
-/// Largest dimension count an array datatype's 32-bit field can express, capped
-/// far below it at the dataspace rank limit so a bad request fails early.
+/// Most dimensions an array datatype may have, as in libhdf5 (`H5S_MAX_RANK`).
 const MAX_ARRAY_DIMS: usize = 32;
 
-/// A datatype message body built from a structured description.
+/// Deepest nesting written, counting the outermost type as 0 and the integer
+/// inside an enumeration as a level of its own.
 ///
-/// Carried by a dataset instead of (not beside) an [`ElemType`], so there is
-/// never a question of which of the two describes the data — see
-/// [`super::tree::DatasetDesc::elem_size`].
+/// The value decoder in `oxih5_format::values` goes this deep and no deeper.
+const MAX_DTYPE_DEPTH: usize = 15;
+
+/// Largest datatype message body: an object header message has a 16-bit size,
+/// which counts the padding to a multiple of 8.
+const MAX_DTYPE_BODY: usize = u16::MAX as usize & !7;
+
+/// A datatype message body together with what the writer needs to know about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EncodedDtype {
     /// The datatype message body, ready to copy into an object header.
@@ -70,386 +71,581 @@ pub(crate) struct EncodedDtype {
     pub(crate) elem_size: usize,
     /// What the type is, for diagnostics only.
     pub(crate) label: String,
-    /// Set for a class-9 sequence: elements are 16-byte global-heap references
-    /// and the payload lives in the global heap rather than in the data area.
-    pub(crate) vlen_base: Option<ElemType>,
+    /// For a class-9 sequence, the on-disk size of one element of its base.
+    pub(crate) vlen_width: Option<usize>,
+    /// Elements hold file addresses (references, or global-heap IDs of
+    /// variable-length values), which are known only once the file is laid out.
+    pub(crate) needs_patches: bool,
 }
 
-/// Class code and version, as the first byte of a datatype message body.
-const fn class_version(class: u8) -> u8 {
-    // Version 1 in the upper nibble, class in the lower one.
-    (1 << 4) | class
+/// Shorthand for the one error kind this module raises.
+fn bad(message: impl Into<String>) -> OxiH5Error {
+    OxiH5Error::Format(message.into())
 }
 
-/// Map a reader-side [`Dtype`] onto a writable member type.
-///
-/// Wider than [`dtype_to_elem_type`] by exactly one case — a fixed-length
-/// string — because a record field is very often one, while a whole *dataset*
-/// of fixed strings has its own entry point that names the width explicitly.
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/// Encode any datatype.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` for any dtype the writer cannot emit inline.
-pub(crate) fn member_elem_type(dtype: &Dtype) -> Result<ElemType, OxiH5Error> {
-    match dtype {
-        Dtype::String {
-            fixed_len: Some(width),
-            ..
-        } => {
-            let width: u32 = narrow("fixed-length string member width", *width)?;
-            if width == 0 {
-                return Err(OxiH5Error::Format(
-                    "a fixed-length string member must be at least one byte wide".to_string(),
-                ));
-            }
-            Ok(ElemType::FixedStr(width))
-        }
-        other => dtype_to_elem_type(other),
+/// Returns `OxiH5Error::Format`, naming the member it is in, for a type that
+/// HDF5 or the reader has no form of: a width outside the class's range, a
+/// compound without members or with overlapping ones, an empty or duplicate
+/// name, an enumeration over something other than an integer, an array without
+/// dimensions, nesting deeper than [`MAX_DTYPE_DEPTH`], or a message body over
+/// 64 KiB.
+pub(crate) fn encode_dtype(dtype: &Dtype) -> Result<EncodedDtype, OxiH5Error> {
+    check_depth(dtype, 0)?;
+    let mut body = Vec::new();
+    let elem_size = encode_type(dtype, None, &mut body)?;
+    if body.len() > MAX_DTYPE_BODY {
+        return Err(bad(format!(
+            "the datatype takes {} bytes to describe, over the {MAX_DTYPE_BODY} an object \
+             header message can hold",
+            body.len()
+        )));
+    }
+    Ok(EncodedDtype {
+        body,
+        elem_size,
+        label: dtype.to_string(),
+        vlen_width: match dtype {
+            Dtype::VarLen { base } => base.stored_size(),
+            _ => None,
+        },
+        needs_patches: patched_part(dtype).is_some(),
+    })
+}
+
+/// Encode a datatype for an entry point that takes raw element bytes.
+///
+/// # Errors
+///
+/// As [`encode_dtype`], and for a type whose elements hold file addresses: the
+/// caller cannot know those, so the bytes could not be right.
+pub(crate) fn encode_raw_dtype(dtype: &Dtype) -> Result<EncodedDtype, OxiH5Error> {
+    let encoded = encode_dtype(dtype)?;
+    match patched_part(dtype) {
+        Some(part) => Err(bad(format!(
+            "{part}: its elements are references or global heap references, whose addresses \
+             are known only once the file is laid out; use create_dataset_from_values"
+        ))),
+        None => Ok(encoded),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Class 6 — compound
-// ---------------------------------------------------------------------------
-
-/// Encode a compound (record) datatype from its member list.
-///
-/// Members are written in the order given, each with the byte offset the caller
-/// declared; the struct size is `struct_size`, which is the stride between
-/// consecutive records on disk.  Nothing is re-packed: a caller that lays out
-/// its rows with C padding declares the offsets that padding produces, and a
-/// caller that packs them tightly declares those instead.
+/// Encode a compound datatype for raw record bytes.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if there are no members, if a member name is
-/// empty or contains a NUL, if a member's type is not writable inline, if two
-/// members overlap or run past `struct_size`, or if the member count overflows
-/// the 24-bit on-disk field.
+/// As [`encode_raw_dtype`].
 pub(crate) fn compound(
     fields: &[CompoundField],
     struct_size: usize,
 ) -> Result<EncodedDtype, OxiH5Error> {
-    if fields.is_empty() {
-        return Err(OxiH5Error::Format(
-            "a compound datatype must have at least one member".to_string(),
-        ));
-    }
-    if fields.len() > MAX_COMPOUND_MEMBERS {
-        return Err(OxiH5Error::Format(format!(
-            "compound datatype has {} members, over the {MAX_COMPOUND_MEMBERS} a version-1 \
-             message can count",
-            fields.len()
-        )));
-    }
-    if struct_size == 0 {
-        return Err(OxiH5Error::Format(
-            "a compound datatype must have a non-zero struct size".to_string(),
-        ));
-    }
-
-    // Resolve every member type first, so a bad one is reported before any
-    // bytes are laid out.
-    let mut members: Vec<(&CompoundField, ElemType)> = Vec::with_capacity(fields.len());
-    let mut occupied = vec![false; struct_size];
-    for field in fields {
-        if field.name.is_empty() {
-            return Err(OxiH5Error::Format(
-                "a compound member name must not be empty".to_string(),
-            ));
-        }
-        if field.name.contains('\0') {
-            return Err(OxiH5Error::Format(format!(
-                "compound member name '{}' contains a NUL byte, which libhdf5 stores \
-                 NUL-terminated and would silently truncate",
-                field.name.escape_debug()
-            )));
-        }
-        if fields.iter().filter(|f| f.name == field.name).count() > 1 {
-            return Err(OxiH5Error::Format(format!(
-                "compound datatype has two members named '{}'",
-                field.name
-            )));
-        }
-        let elem = member_elem_type(&field.dtype)
-            .map_err(|e| OxiH5Error::Format(format!("compound member '{}': {e}", field.name)))?;
-        let end = field
-            .offset
-            .checked_add(elem.byte_size())
-            .ok_or_else(|| OxiH5Error::Format("compound member offset overflows".to_string()))?;
-        if end > struct_size {
-            return Err(OxiH5Error::Format(format!(
-                "compound member '{}' occupies bytes {}..{end} of a {struct_size}-byte record",
-                field.name, field.offset
-            )));
-        }
-        for slot in &mut occupied[field.offset..end] {
-            if *slot {
-                return Err(OxiH5Error::Format(format!(
-                    "compound member '{}' at offset {} overlaps another member",
-                    field.name, field.offset
-                )));
-            }
-            *slot = true;
-        }
-        members.push((field, elem));
-    }
-
-    // Size, then write: one formula, used twice, exactly as the object header
-    // does it.
-    let body_size = DT_PREFIX
-        + members
-            .iter()
-            .map(|(field, elem)| {
-                pad8(field.name.len() + 1) + 4 + MEMBER_DIM_BLOCK + elem.nested_dt_body_size()
-            })
-            .sum::<usize>();
-
-    let mut body = vec![0u8; body_size];
-    body[0] = class_version(6);
-    // Member count is the low 24 bits of the class bit field.
-    let count = members.len();
-    body[1] = (count & 0xFF) as u8;
-    body[2] = ((count >> 8) & 0xFF) as u8;
-    body[3] = ((count >> 16) & 0xFF) as u8;
-    write_u32_le(&mut body, 4, narrow("compound struct size", struct_size)?);
-
-    let mut pos = DT_PREFIX;
-    for (field, elem) in &members {
-        // Version-1 member names are NUL-terminated and padded to 8 bytes.
-        let name_span = pad8(field.name.len() + 1);
-        body[pos..pos + field.name.len()].copy_from_slice(field.name.as_bytes());
-        pos += name_span;
-        write_u32_le(
-            &mut body,
-            pos,
-            narrow("compound member offset", field.offset)?,
-        );
-        pos += 4;
-        // The obsolete dimension block stays zero: dimensionality 0.
-        pos += MEMBER_DIM_BLOCK;
-        pos += write_nested_datatype_body(&mut body, pos, *elem)?;
-    }
-    check_size("compound datatype body", pos, body_size)?;
-
-    let names: Vec<&str> = members.iter().map(|(f, _)| f.name.as_str()).collect();
-    Ok(EncodedDtype {
-        body,
-        elem_size: struct_size,
-        label: format!("compound {{{}}}", names.join(", ")),
-        vlen_base: None,
+    encode_raw_dtype(&Dtype::Compound {
+        fields: fields.to_vec(),
+        size: struct_size,
     })
 }
 
-// ---------------------------------------------------------------------------
-// Class 9 subtype 0 — variable-length sequence
-// ---------------------------------------------------------------------------
-
-/// Encode a variable-length **sequence** datatype over `base`.
+/// Encode a sequence datatype whose elements are raw bytes of `base`.
 ///
-/// This is the ragged-array type: every element of the dataset is a 16-byte
-/// global-heap reference whose sequence length counts *elements of `base`*, not
-/// bytes — verified against libhdf5, which writes `seq_len = 3` and a 12-byte
-/// heap object for a three-element `int32` sequence.
+/// The sequences themselves are global heap objects, which the writer lays out;
+/// only `base` must not need any address.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if `base` is itself variable-length, which
-/// would need a second level of heap references this writer does not lay out.
-pub(crate) fn vlen_sequence(base: ElemType) -> Result<EncodedDtype, OxiH5Error> {
-    if matches!(base, ElemType::VlenStr) {
-        return Err(OxiH5Error::Format(
-            "a variable-length sequence of variable-length strings is not writable: its \
-             elements would themselves be heap references"
-                .to_string(),
-        ));
-    }
-
-    let body_size = DT_PREFIX + base.nested_dt_body_size();
-    let mut body = vec![0u8; body_size];
-    body[0] = class_version(9);
-    // Bit field: low nibble 0 = sequence (1 would be a string).  A sequence has
-    // no padding or charset nibble, so bytes 1..4 stay zero.
-    write_u32_le(&mut body, 4, narrow("vlen reference size", VLEN_REF_SIZE)?);
-    let wrote = write_nested_datatype_body(&mut body, DT_PREFIX, base)?;
-    check_size("vlen sequence datatype body", DT_PREFIX + wrote, body_size)?;
-
-    Ok(EncodedDtype {
-        body,
-        elem_size: VLEN_REF_SIZE,
-        label: format!("vlen sequence of {base:?}"),
-        vlen_base: Some(base),
+/// As [`encode_raw_dtype`].
+pub(crate) fn vlen_sequence(base: &Dtype) -> Result<EncodedDtype, OxiH5Error> {
+    encode_raw_dtype(base)?;
+    encode_dtype(&Dtype::VarLen {
+        base: Box::new(base.clone()),
     })
 }
 
-// ---------------------------------------------------------------------------
-// Class 10 — array
-// ---------------------------------------------------------------------------
-
-/// Encode an array datatype: a fixed-shape block of `base` per element.
-///
-/// Emitted as datatype message **version 2**, not version 1 like every other
-/// class here.  That is not a style choice: the array class was introduced
-/// *with* version 2, libhdf5 refuses a version-1 array outright ("bad version
-/// number for datatype message"), and version 2 is what `H5T__array_encode`
-/// produces — dimensionality byte, three reserved bytes, 4-byte dimension
-/// sizes, then a permutation index per dimension.
+/// Encode an array datatype for raw element bytes.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if `dims` is empty, holds a zero extent, is
-/// deeper than [`MAX_ARRAY_DIMS`], or if the element size overflows.
-pub(crate) fn array(base: ElemType, dims: &[usize]) -> Result<EncodedDtype, OxiH5Error> {
-    if dims.is_empty() {
-        return Err(OxiH5Error::Format(
-            "an array datatype must have at least one dimension".to_string(),
-        ));
-    }
-    if dims.len() > MAX_ARRAY_DIMS {
-        return Err(OxiH5Error::Format(format!(
-            "array datatype has {} dimensions, over the writer's limit of {MAX_ARRAY_DIMS}",
-            dims.len()
-        )));
-    }
-    let mut count = 1usize;
-    for &dim in dims {
-        if dim == 0 {
-            return Err(OxiH5Error::Format(
-                "an array datatype dimension must not be zero".to_string(),
-            ));
-        }
-        count = count
-            .checked_mul(dim)
-            .ok_or_else(|| OxiH5Error::Format("array datatype extent overflows".to_string()))?;
-    }
-    let elem_size = count
-        .checked_mul(base.byte_size())
-        .ok_or_else(|| OxiH5Error::Format("array datatype byte size overflows".to_string()))?;
-
-    // Version 2: dimensionality (1) + reserved (3) + dim sizes (4 each) + a
-    // permutation index per dimension (4 each), then the inline base type.
-    let dims_start = DT_PREFIX + 4;
-    let perm_end = dims_start + dims.len() * 8;
-    let body_size = perm_end + base.nested_dt_body_size();
-
-    let mut body = vec![0u8; body_size];
-    body[0] = (ARRAY_DT_VERSION << 4) | 10;
-    write_u32_le(&mut body, 4, narrow("array element size", elem_size)?);
-    body[DT_PREFIX] = narrow::<u8>("array dimensionality", dims.len())?;
-    // [9..12] reserved.
-    for (i, &dim) in dims.iter().enumerate() {
-        write_u32_le(&mut body, dims_start + i * 4, narrow("array extent", dim)?);
-        // The permutation is the identity: libhdf5 has never used anything else
-        // and every reader ignores it, but the field must be present in v2.
-        write_u32_le(
-            &mut body,
-            dims_start + dims.len() * 4 + i * 4,
-            narrow("array permutation index", i)?,
-        );
-    }
-    let wrote = write_nested_datatype_body(&mut body, perm_end, base)?;
-    check_size("array datatype body", perm_end + wrote, body_size)?;
-
-    Ok(EncodedDtype {
-        body,
-        elem_size,
-        label: format!("array {dims:?} of {base:?}"),
-        vlen_base: None,
+/// As [`encode_raw_dtype`].
+pub(crate) fn array(base: &Dtype, dims: &[usize]) -> Result<EncodedDtype, OxiH5Error> {
+    encode_raw_dtype(&Dtype::Array {
+        base: Box::new(base.clone()),
+        dims: dims.to_vec(),
     })
 }
-
-// ---------------------------------------------------------------------------
-// Class 5 — opaque
-// ---------------------------------------------------------------------------
 
 /// Encode an opaque datatype: `size` uninterpreted bytes carrying `tag`.
 ///
-/// The tag is an ASCII label a reader may use to recognise the bytes (h5py
-/// writes `NUMPY:|V7` for a `void7` dtype); it is stored NUL-padded to an
-/// 8-byte boundary and its *padded* length goes in the bit field, which is how
-/// `oxih5_format::datatype` recovers the properties section's width.
-///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if `size` is zero, if the tag contains a NUL,
-/// or if the padded tag is longer than the 8-bit field that counts it.
+/// As [`encode_dtype`].
 pub(crate) fn opaque(size: usize, tag: &str) -> Result<EncodedDtype, OxiH5Error> {
-    if size == 0 {
-        return Err(OxiH5Error::Format(
-            "an opaque datatype must be at least one byte wide".to_string(),
-        ));
-    }
-    if tag.contains('\0') {
-        return Err(OxiH5Error::Format(
-            "an opaque datatype tag must not contain a NUL byte".to_string(),
-        ));
-    }
-    // The stored tag is NUL-padded to 8 bytes; an exact multiple still gets a
-    // terminator, matching libhdf5 (`H5T__opaque_encode`).
-    let tag_span = pad8(tag.len() + 1);
-    let tag_len: u8 = u8::try_from(tag_span).map_err(|_| {
-        OxiH5Error::Format(format!(
-            "opaque datatype tag is {} bytes, over the 255-byte on-disk limit",
-            tag.len()
-        ))
-    })?;
-
-    let body_size = DT_PREFIX + tag_span;
-    let mut body = vec![0u8; body_size];
-    body[0] = class_version(5);
-    body[1] = tag_len;
-    write_u32_le(&mut body, 4, narrow("opaque element size", size)?);
-    body[DT_PREFIX..DT_PREFIX + tag.len()].copy_from_slice(tag.as_bytes());
-
-    Ok(EncodedDtype {
-        body,
-        elem_size: size,
-        label: format!("opaque {size}B '{tag}'"),
-        vlen_base: None,
+    encode_dtype(&Dtype::Opaque {
+        size,
+        tag: tag.to_string(),
     })
 }
 
-// ---------------------------------------------------------------------------
-// Class 4 — bitfield
-// ---------------------------------------------------------------------------
-
-/// Encode a bitfield datatype: `size` bytes of flags, `size * 8` bits precise.
+/// Encode a bitfield datatype of `size` bytes.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if `size` is zero or wider than eight bytes,
-/// the range whose precision fits the 16-bit field.
+/// As [`encode_dtype`].
 pub(crate) fn bitfield(size: usize, order: ByteOrder) -> Result<EncodedDtype, OxiH5Error> {
-    if size == 0 || size > 8 {
-        return Err(OxiH5Error::Format(format!(
-            "a bitfield datatype must be 1..=8 bytes wide, not {size}"
+    encode_dtype(&Dtype::Bitfield { size, order })
+}
+
+// ---------------------------------------------------------------------------
+// Questions about a type
+// ---------------------------------------------------------------------------
+
+/// The types directly inside `dtype`.
+fn children(dtype: &Dtype) -> Vec<&Dtype> {
+    match dtype {
+        Dtype::Compound { fields, .. } => fields.iter().map(|f| &f.dtype).collect(),
+        Dtype::Array { base, .. } | Dtype::Enum { base, .. } | Dtype::VarLen { base } => {
+            vec![base]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Refuse a type that is nested too deeply, before anything else recurses.
+fn check_depth(dtype: &Dtype, depth: usize) -> Result<(), OxiH5Error> {
+    if depth > MAX_DTYPE_DEPTH {
+        return Err(bad(format!(
+            "the datatype is nested more than {MAX_DTYPE_DEPTH} levels deep"
         )));
     }
+    children(dtype)
+        .into_iter()
+        .try_for_each(|child| check_depth(child, depth + 1))
+}
 
-    // Version 1: 8-byte header plus a 4-byte properties section holding the bit
-    // offset and the bit precision — the same shape as class 0.
-    let body_size = DT_PREFIX + 4;
-    let mut body = vec![0u8; body_size];
-    body[0] = class_version(4);
-    body[1] = match order {
-        ByteOrder::Little => 0x00,
-        ByteOrder::Big => 0x01,
+/// Where a type holds references or variable-length values, if it does.
+fn patched_part(dtype: &Dtype) -> Option<String> {
+    match dtype {
+        Dtype::VarLen { .. } => Some("a variable-length sequence".to_string()),
+        Dtype::String {
+            fixed_len: None, ..
+        } => Some("a variable-length string".to_string()),
+        Dtype::Reference { ref_type } => Some(format!("{ref_type:?} references").to_lowercase()),
+        Dtype::Array { base, .. } => patched_part(base).map(|part| format!("array of {part}")),
+        Dtype::Compound { fields, .. } => fields.iter().find_map(|field| {
+            patched_part(&field.dtype)
+                .map(|part| format!("compound member '{}': {part}", field.name))
+        }),
+        _ => None,
+    }
+}
+
+/// The version a type gets when nothing around it asks for a higher one.
+fn own_version(dtype: &Dtype) -> u8 {
+    let inner = children(dtype).into_iter().map(own_version).max();
+    match dtype {
+        Dtype::Array { .. } => ARRAY_DT_VERSION,
+        _ => inner.unwrap_or(1),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The encoder
+// ---------------------------------------------------------------------------
+
+/// Append the 8-byte prefix every datatype body starts with.
+fn push_prefix(
+    out: &mut Vec<u8>,
+    class: u8,
+    version: u8,
+    bits: [u8; 3],
+    size: usize,
+) -> Result<(), OxiH5Error> {
+    let size: u32 =
+        u32::try_from(size).map_err(|_| bad(format!("an element of {size} bytes is too large")))?;
+    out.push((version << 4) | class);
+    out.extend_from_slice(&bits);
+    out.extend_from_slice(&size.to_le_bytes());
+    Ok(())
+}
+
+/// The class bit field that counts the members of a compound or enumeration.
+fn member_count_bits(what: &str, count: usize) -> Result<[u8; 3], OxiH5Error> {
+    if count == 0 {
+        return Err(bad(format!("{what} must have at least one member")));
+    }
+    if count > MAX_MEMBERS {
+        return Err(bad(format!(
+            "{what} has {count} members, over the {MAX_MEMBERS} its message can count"
+        )));
+    }
+    let [a, b, c, ..] = count.to_le_bytes();
+    Ok([a, b, c])
+}
+
+/// Check a compound's or enumeration's member name against the ones before it.
+fn check_member_name<'a>(
+    what: &str,
+    name: &'a str,
+    seen: &mut HashSet<&'a str>,
+) -> Result<(), OxiH5Error> {
+    if name.is_empty() {
+        return Err(bad(format!("{what} member name must not be empty")));
+    }
+    if name.contains('\0') {
+        return Err(bad(format!(
+            "{what} member name '{}' contains a NUL byte, at which a reader would cut it off",
+            name.escape_debug()
+        )));
+    }
+    if !seen.insert(name) {
+        return Err(bad(format!(
+            "{what} datatype has two members named '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Append a NUL-terminated name, padded to 8 bytes as versions 1 and 2 have it.
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    let end = out.len() + pad8(name.len() + 1);
+    out.extend_from_slice(name.as_bytes());
+    out.resize(end, 0);
+}
+
+/// Bit 0 of the class bit field of a type with a byte order.
+const fn order_bit(order: ByteOrder) -> u8 {
+    match order {
+        ByteOrder::Little => 0,
+        ByteOrder::Big => 1,
+    }
+}
+
+/// Append `dtype` to `out`; returns the on-disk size of one element.
+///
+/// `version` is what an enclosing compound demands of the types in it.
+fn encode_type(dtype: &Dtype, version: Option<u8>, out: &mut Vec<u8>) -> Result<usize, OxiH5Error> {
+    let own = || version.unwrap_or_else(|| own_version(dtype));
+    match dtype {
+        Dtype::Int {
+            size,
+            signed,
+            order,
+        } => {
+            check_width("an integer", *size)?;
+            let bits = order_bit(*order) | (u8::from(*signed) << 3);
+            push_prefix(out, 0, 1, [bits, 0, 0], *size)?;
+            push_precision(out, *size)
+        }
+
+        Dtype::Float { size, .. } => {
+            let elem = dtype_to_elem_type(dtype).map_err(|_| {
+                bad(format!(
+                    "a floating-point number must be 2, 4 or 8 bytes wide, not {size}"
+                ))
+            })?;
+            let start = out.len();
+            out.resize(start + elem.nested_dt_body_size(), 0);
+            write_nested_datatype_body(out, start, elem)?;
+            Ok(*size)
+        }
+
+        Dtype::String {
+            fixed_len: Some(len),
+            charset,
+        } => {
+            if *len == 0 {
+                return Err(bad(
+                    "a fixed-length string must be at least one byte wide".to_string()
+                ));
+            }
+            // Bits 0–3: padded with NULs.  Bits 4–7: character set.
+            let bits = 0x01 | (charset_code(charset) << 4);
+            push_prefix(out, 3, 1, [bits, 0, 0], *len)?;
+            Ok(*len)
+        }
+
+        Dtype::String {
+            fixed_len: None,
+            charset,
+        } => {
+            // As libhdf5 writes it: terminated by NUL, over unsigned bytes.
+            let bits = [0x01, charset_code(charset), 0];
+            push_prefix(out, 9, own(), bits, VLEN_REF_SIZE)?;
+            push_prefix(out, 0, 1, [0; 3], 1)?;
+            push_precision(out, 1)?;
+            Ok(VLEN_REF_SIZE)
+        }
+
+        Dtype::Bitfield { size, order } => {
+            check_width("a bitfield", *size)?;
+            push_prefix(out, 4, 1, [order_bit(*order), 0, 0], *size)?;
+            push_precision(out, *size)
+        }
+
+        Dtype::Opaque { size, tag } => {
+            if *size == 0 {
+                return Err(bad("an opaque datatype must be at least one byte wide"));
+            }
+            if tag.contains('\0') {
+                return Err(bad("an opaque datatype tag must not contain a NUL byte"));
+            }
+            // The tag's padded length, terminator included, is in bits 0–7.
+            let span = u8::try_from(pad8(tag.len() + 1)).map_err(|_| {
+                bad(format!(
+                    "an opaque datatype tag of {} bytes is over the 247 the format can hold",
+                    tag.len()
+                ))
+            })?;
+            push_prefix(out, 5, 1, [span, 0, 0], *size)?;
+            push_name(out, tag);
+            Ok(*size)
+        }
+
+        Dtype::Reference { ref_type } => {
+            let (kind, size) = match ref_type {
+                RefType::Object => (0, 8),
+                RefType::Region => (1, 12),
+            };
+            push_prefix(out, 7, 1, [kind, 0, 0], size)?;
+            Ok(size)
+        }
+
+        Dtype::VarLen { base } => {
+            push_prefix(out, 9, own(), [0; 3], VLEN_REF_SIZE)?;
+            encode_type(base, version, out)
+                .map_err(|e| within("variable-length sequence base", e))?;
+            Ok(VLEN_REF_SIZE)
+        }
+
+        Dtype::Array { base, dims } => encode_array(base, dims, own(), version, out),
+        Dtype::Enum { base, members } => encode_enum(base, members, own(), out),
+        Dtype::Compound { fields, size } => encode_compound(fields, *size, own(), out),
+    }
+}
+
+/// Class bits of a character set.
+const fn charset_code(charset: &Charset) -> u8 {
+    match charset {
+        Charset::Ascii => 0,
+        Charset::Utf8 => 1,
+    }
+}
+
+/// The widths an integer or bitfield can have: what fits the reader's 64 bits.
+fn check_width(what: &str, size: usize) -> Result<(), OxiH5Error> {
+    if (1..=8).contains(&size) {
+        Ok(())
+    } else {
+        Err(bad(format!("{what} must be 1 to 8 bytes wide, not {size}")))
+    }
+}
+
+/// Append bit offset 0 and full precision; returns `size`.
+fn push_precision(out: &mut Vec<u8>, size: usize) -> Result<usize, OxiH5Error> {
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&narrow::<u16>("bit precision", size * 8)?.to_le_bytes());
+    Ok(size)
+}
+
+/// Say which part of a type an error is about.
+fn within(part: &str, error: OxiH5Error) -> OxiH5Error {
+    match error {
+        OxiH5Error::Format(message) => bad(format!("{part}: {message}")),
+        other => other,
+    }
+}
+
+/// Append an array type: dimensionality, reserved bytes, sizes, permutation.
+fn encode_array(
+    base: &Dtype,
+    dims: &[usize],
+    own: u8,
+    version: Option<u8>,
+    out: &mut Vec<u8>,
+) -> Result<usize, OxiH5Error> {
+    if dims.is_empty() {
+        return Err(bad("an array datatype must have at least one dimension"));
+    }
+    if dims.len() > MAX_ARRAY_DIMS {
+        return Err(bad(format!(
+            "an array datatype has {} dimensions, over the limit of {MAX_ARRAY_DIMS}",
+            dims.len()
+        )));
+    }
+    let start = out.len();
+    push_prefix(out, 10, own, [0; 3], 0)?;
+    out.extend_from_slice(&[narrow("array dimensionality", dims.len())?, 0, 0, 0]);
+    let mut count = 1usize;
+    for &dim in dims {
+        if dim == 0 {
+            return Err(bad("an array datatype dimension must not be zero"));
+        }
+        count = count
+            .checked_mul(dim)
+            .ok_or_else(|| bad("the extent of an array datatype overflows"))?;
+        let dim =
+            u32::try_from(dim).map_err(|_| bad(format!("array dimension {dim} is too large")))?;
+        out.extend_from_slice(&dim.to_le_bytes());
+    }
+    // The permutation is always the identity, and readers ignore it.
+    for (index, _) in (0u32..).zip(dims) {
+        out.extend_from_slice(&index.to_le_bytes());
+    }
+    let base_size = encode_type(base, version, out).map_err(|e| within("array base", e))?;
+    let size = count
+        .checked_mul(base_size)
+        .ok_or_else(|| bad("the byte size of an array datatype overflows"))?;
+    let field = u32::try_from(size)
+        .map_err(|_| bad(format!("an array datatype of {size} bytes is too large")))?;
+    out[start + 4..start + 8].copy_from_slice(&field.to_le_bytes());
+    Ok(size)
+}
+
+/// The bytes of an enumeration member or value, encoded as the base integer.
+///
+/// `None` when the value does not fit.  A 64-bit unsigned base takes the bit
+/// pattern of a negative value, which is how the reader reports the numbers
+/// above `i64::MAX`.
+pub(crate) fn enum_value_bytes(base: &Dtype, value: i64) -> Option<Vec<u8>> {
+    let Dtype::Int {
+        size,
+        signed,
+        order,
+    } = base
+    else {
+        return None;
     };
-    write_u32_le(&mut body, 4, narrow("bitfield element size", size)?);
-    // [8..10] bit offset = 0.
-    write_u16_le(&mut body, 10, (size * 8) as u16);
+    let fits = match (signed, size) {
+        (_, 8) => true,
+        (_, 0 | 9..) => false,
+        (true, _) => {
+            let limit = 1i64 << (size * 8 - 1);
+            (-limit..limit).contains(&value)
+        }
+        (false, _) => (0..1i64 << (size * 8)).contains(&value),
+    };
+    fits.then(|| int_bytes(value as u64, *size, *order))
+}
 
-    Ok(EncodedDtype {
-        body,
-        elem_size: size,
-        label: format!("bitfield {size}B {order}"),
-        vlen_base: None,
-    })
+/// The low `size` (1–8) bytes of `value` in a byte order.
+pub(crate) fn int_bytes(value: u64, size: usize, order: ByteOrder) -> Vec<u8> {
+    let mut bytes = value.to_le_bytes()[..size.min(8)].to_vec();
+    if order == ByteOrder::Big {
+        bytes.reverse();
+    }
+    bytes
+}
+
+/// Append an enumeration: the base integer, all names, then all values.
+fn encode_enum(
+    base: &Dtype,
+    members: &[(String, i64)],
+    own: u8,
+    out: &mut Vec<u8>,
+) -> Result<usize, OxiH5Error> {
+    let Dtype::Int { size, .. } = base else {
+        return Err(bad(format!(
+            "an enumeration must be over an integer type, not {base}"
+        )));
+    };
+    let bits = member_count_bits("an enumeration", members.len())?;
+    push_prefix(out, 8, own, bits, *size)?;
+    encode_type(base, None, out).map_err(|e| within("enumeration base", e))?;
+
+    let mut names = HashSet::new();
+    let mut numbers = HashSet::new();
+    for (name, value) in members {
+        check_member_name("an enumeration", name, &mut names)?;
+        if !numbers.insert(value) {
+            return Err(bad(format!(
+                "enumeration member '{name}' has the value {value}, like one before it"
+            )));
+        }
+        push_name(out, name);
+    }
+    for (name, value) in members {
+        let bytes = enum_value_bytes(base, *value).ok_or_else(|| {
+            bad(format!(
+                "enumeration member '{name}': {value} does not fit {base}"
+            ))
+        })?;
+        out.extend_from_slice(&bytes);
+    }
+    Ok(*size)
+}
+
+/// Append a compound: each member's name, offset and type.
+///
+/// Members keep the order and the offsets they were declared with, so that a
+/// padded record and a packed one stay two different types.
+fn encode_compound(
+    fields: &[CompoundField],
+    size: usize,
+    own: u8,
+    out: &mut Vec<u8>,
+) -> Result<usize, OxiH5Error> {
+    let bits = member_count_bits("a compound datatype", fields.len())?;
+    if size == 0 {
+        return Err(bad("a compound datatype must have a non-zero struct size"));
+    }
+    push_prefix(out, 6, own, bits, size)?;
+
+    let mut names = HashSet::new();
+    let mut extents = Vec::with_capacity(fields.len());
+    for field in fields {
+        check_member_name("a compound", &field.name, &mut names)?;
+        push_name(out, &field.name);
+        let offset = u32::try_from(field.offset).map_err(|_| {
+            bad(format!(
+                "compound member '{}': offset {} is too large",
+                field.name, field.offset
+            ))
+        })?;
+        out.extend_from_slice(&offset.to_le_bytes());
+        if own == 1 {
+            out.resize(out.len() + MEMBER_DIM_BLOCK, 0);
+        }
+        let width = encode_type(&field.dtype, Some(own), out)
+            .map_err(|e| within(&format!("compound member '{}'", field.name), e))?;
+        let end = field.offset.saturating_add(width);
+        if end > size {
+            return Err(bad(format!(
+                "compound member '{}' occupies bytes {}..{end} of a {size}-byte record",
+                field.name, field.offset
+            )));
+        }
+        extents.push((field.offset, end, field.name.as_str()));
+        if out.len() > MAX_DTYPE_BODY {
+            return Err(bad(format!(
+                "the datatype takes more than the {MAX_DTYPE_BODY} bytes an object header \
+                 message can hold, at compound member '{}'",
+                field.name
+            )));
+        }
+    }
+
+    extents.sort_unstable();
+    for pair in extents.windows(2) {
+        if let [(_, end, _), (start, _, name)] = pair {
+            if start < end {
+                return Err(bad(format!(
+                    "compound member '{name}' at offset {start} overlaps another member"
+                )));
+            }
+        }
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::elem::ElemType;
     use oxih5_core::Charset;
     use oxih5_format::datatype::parse_datatype;
 
@@ -528,7 +724,7 @@ mod tests {
         .expect("encode");
 
         let dtype = parse_datatype(&encoded.body).expect("parse");
-        let Dtype::Compound { fields } = &dtype else {
+        let Dtype::Compound { fields, .. } = &dtype else {
             panic!("expected a compound, got {dtype:?}");
         };
         assert_eq!(fields.len(), 3);
@@ -559,7 +755,7 @@ mod tests {
             16,
         )
         .expect("encode");
-        let Dtype::Compound { fields } = parse_datatype(&encoded.body).expect("parse") else {
+        let Dtype::Compound { fields, .. } = parse_datatype(&encoded.body).expect("parse") else {
             panic!("expected a compound");
         };
         assert_eq!(fields[1].offset, 8, "the 4-byte hole is preserved");
@@ -610,7 +806,7 @@ mod tests {
     /// Byte-pinned against libhdf5's `h5py.vlen_dtype(numpy.int32)`.
     #[test]
     fn vlen_sequence_body_matches_libhdf5() {
-        let encoded = vlen_sequence(ElemType::I32).expect("encode");
+        let encoded = vlen_sequence(&i32_dtype()).expect("encode");
         assert_eq!(
             encoded.body,
             vec![
@@ -621,7 +817,7 @@ mod tests {
             ]
         );
         assert_eq!(encoded.elem_size, 16);
-        assert_eq!(encoded.vlen_base, Some(ElemType::I32));
+        assert_eq!(encoded.vlen_width, Some(4));
 
         let dtype = parse_datatype(&encoded.body).expect("parse");
         assert_eq!(
@@ -634,16 +830,29 @@ mod tests {
 
     #[test]
     fn vlen_sequence_covers_every_fixed_base_and_refuses_vlen_ones() {
-        for base in [ElemType::F64, ElemType::U8, ElemType::I16, ElemType::F16] {
-            let encoded = vlen_sequence(base).expect("encode");
-            let Dtype::VarLen { base: parsed } = parse_datatype(&encoded.body).expect("parse")
-            else {
-                panic!("expected a vlen sequence for {base:?}");
-            };
-            assert_eq!(parsed.size(), Some(base.byte_size()));
+        let int = |size| Dtype::Int {
+            size,
+            signed: false,
+            order: ByteOrder::Big,
+        };
+        let pair = Dtype::Compound {
+            fields: vec![field("a", 0, i32_dtype()), field("b", 4, f64_dtype())],
+            size: 16,
+        };
+        for base in [f64_dtype(), int(1), int(2), int(3), pair] {
+            let encoded = vlen_sequence(&base).expect("encode");
+            assert_eq!(encoded.vlen_width, base.size());
+            let parsed = parse_datatype(&encoded.body).expect("parse");
+            assert_eq!(
+                parsed,
+                Dtype::VarLen {
+                    base: Box::new(base)
+                }
+            );
         }
-        let err = vlen_sequence(ElemType::VlenStr).expect_err("nested vlen");
+        let err = vlen_sequence(&vlen_str(Charset::Utf8)).expect_err("nested vlen");
         assert!(format!("{err}").contains("heap references"), "{err}");
+        assert!(format!("{err}").contains("create_dataset_from_values"));
     }
 
     /// Byte-pinned against `h5t.array_create(h5t.NATIVE_INT32, (2, 3))` as
@@ -651,7 +860,7 @@ mod tests {
     /// class byte, without which libhdf5 refuses the file outright.
     #[test]
     fn array_body_matches_libhdf5_byte_for_byte() {
-        let encoded = array(ElemType::I32, &[2, 3]).expect("encode");
+        let encoded = array(&i32_dtype(), &[2, 3]).expect("encode");
         assert_eq!(
             encoded.body,
             vec![
@@ -678,10 +887,10 @@ mod tests {
 
     #[test]
     fn array_rejects_degenerate_shapes() {
-        assert!(array(ElemType::I32, &[]).is_err(), "no dimensions");
-        assert!(array(ElemType::I32, &[2, 0]).is_err(), "zero extent");
+        assert!(array(&i32_dtype(), &[]).is_err(), "no dimensions");
+        assert!(array(&i32_dtype(), &[2, 0]).is_err(), "zero extent");
         let deep: Vec<usize> = vec![1; MAX_ARRAY_DIMS + 1];
-        assert!(array(ElemType::I32, &deep).is_err(), "too deep");
+        assert!(array(&i32_dtype(), &deep).is_err(), "too deep");
     }
 
     /// Byte-pinned against libhdf5's `h5py.opaque_dtype(numpy.dtype('V7'))`,
@@ -760,9 +969,276 @@ mod tests {
         // would land four bytes late and the reader would see garbage.
         let encoded =
             compound(&[field("a", 0, i32_dtype()), field("b", 4, i32_dtype())], 8).expect("encode");
-        let Dtype::Compound { fields } = parse_datatype(&encoded.body).expect("parse") else {
+        let Dtype::Compound { fields, .. } = parse_datatype(&encoded.body).expect("parse") else {
             panic!("expected a compound");
         };
         assert_eq!(fields[1].name, "b");
+    }
+
+    // -----------------------------------------------------------------------
+    // Nested types
+    // -----------------------------------------------------------------------
+
+    fn vlen_str(charset: Charset) -> Dtype {
+        Dtype::String {
+            fixed_len: None,
+            charset,
+        }
+    }
+
+    fn array_of(base: Dtype, dims: &[usize]) -> Dtype {
+        Dtype::Array {
+            base: Box::new(base),
+            dims: dims.to_vec(),
+        }
+    }
+
+    fn vlen_of(base: Dtype) -> Dtype {
+        Dtype::VarLen {
+            base: Box::new(base),
+        }
+    }
+
+    fn enum_of(size: usize, order: ByteOrder, members: &[(&str, i64)]) -> Dtype {
+        Dtype::Enum {
+            base: Box::new(Dtype::Int {
+                size,
+                signed: size == 1,
+                order,
+            }),
+            members: members.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
+        }
+    }
+
+    fn encode(dtype: &Dtype) -> Vec<u8> {
+        let body = encode_dtype(dtype).expect("encode").body;
+        assert_eq!(&parse_datatype(&body).expect("parse"), dtype);
+        body
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u32> = text.chars().filter_map(|c| c.to_digit(16)).collect();
+        digits.chunks(2).map(|d| (d[0] * 16 + d[1]) as u8).collect()
+    }
+
+    /// The bodies h5py 3.16 / libhdf5 2.0.0 encodes for the same numpy types.
+    #[test]
+    fn nested_bodies_match_libhdf5() {
+        const LE: ByteOrder = ByteOrder::Little;
+        let f32_dtype = Dtype::Float { size: 4, order: LE };
+        let i16_dtype = Dtype::Int {
+            size: 2,
+            signed: true,
+            order: LE,
+        };
+        let dims = "00000000 00000000 00000000 00000000 00000000 00000000 00000000";
+
+        // [('a','<i4'), ('n',[('x','<f4'),('y','<f4')])]
+        let pair = Dtype::Compound {
+            fields: vec![
+                field("x", 0, f32_dtype.clone()),
+                field("y", 4, f32_dtype.clone()),
+            ],
+            size: 8,
+        };
+        let f4 = "11201f00 04000000 00002000 17080017 7f000000";
+        let i4 = "10080000 04000000 00002000";
+        assert_eq!(
+            encode(&Dtype::Compound {
+                fields: vec![field("a", 0, i32_dtype()), field("n", 4, pair)],
+                size: 12
+            }),
+            unhex(&format!(
+                "16020000 0c000000 61000000 00000000 00000000 {dims} {i4}
+                 6e000000 00000000 04000000 {dims}
+                 16020000 08000000 78000000 00000000 00000000 {dims} {f4}
+                 79000000 00000000 04000000 {dims} {f4}"
+            ))
+        );
+
+        // [('a','<i4'), ('v','<f8',(3,))]: an array makes the compound version 2.
+        assert_eq!(
+            encode(&Dtype::Compound {
+                fields: vec![
+                    field("a", 0, i32_dtype()),
+                    field("v", 4, array_of(f64_dtype(), &[3])),
+                ],
+                size: 28
+            }),
+            unhex(&format!(
+                "26020000 1c000000 61000000 00000000 00000000 {i4}
+                 76000000 00000000 04000000 2a000000 18000000 01000000 03000000 00000000
+                 11203f00 08000000 00004000 340b0034 ff030000"
+            ))
+        );
+
+        // An array of [('x','<f4'),('y','<i2')]: the base stays version 1.
+        let odd = Dtype::Compound {
+            fields: vec![field("x", 0, f32_dtype), field("y", 4, i16_dtype)],
+            size: 6,
+        };
+        assert_eq!(
+            encode(&array_of(odd, &[2])),
+            unhex(&format!(
+                "2a000000 0c000000 01000000 02000000 00000000
+                 16020000 06000000 78000000 00000000 00000000 {dims} {f4}
+                 79000000 00000000 04000000 {dims} 10080000 02000000 00001000"
+            ))
+        );
+
+        // A sequence of [('v','<i4',(2,))] takes the version of its base.
+        assert_eq!(
+            encode(&vlen_of(Dtype::Compound {
+                fields: vec![field("v", 0, array_of(i32_dtype(), &[2]))],
+                size: 8
+            })),
+            unhex(&format!(
+                "29000000 10000000 26010000 08000000 76000000 00000000 00000000
+                 2a000000 08000000 01000000 02000000 00000000 {i4}"
+            ))
+        );
+
+        // [('b','?',(2,)), ('e',enum{'A':1}), ('o','V3')]: the enumerations are
+        // raised with the compound, the opaque type is not.
+        let boolean = enum_of(1, LE, &[("FALSE", 0), ("TRUE", 1)]);
+        let mixed = encode(&Dtype::Compound {
+            fields: vec![
+                field("b", 0, array_of(boolean, &[2])),
+                field("e", 2, enum_of(1, LE, &[("A", 1)])),
+                field(
+                    "o",
+                    3,
+                    Dtype::Opaque {
+                        size: 3,
+                        tag: String::new(),
+                    },
+                ),
+            ],
+            size: 6,
+        });
+        let want = unhex(
+            "26030000 06000000 62000000 00000000 00000000
+                 2a000000 02000000 01000000 02000000 00000000
+                 28020000 01000000 10080000 01000000 00000800
+                 46414c53 45000000 54525545 00000000 0001
+                 65000000 00000000 02000000 28010000 01000000 10080000 01000000 00000800
+                 41000000 00000000 01 6f000000 00000000 03000000 15",
+        );
+        assert_eq!(mixed[..want.len()], want);
+    }
+
+    #[test]
+    fn atomic_and_enum_bodies_match_libhdf5() {
+        assert_eq!(
+            encode(&enum_of(2, ByteOrder::Big, &[("A", 1), ("BB", 60000)])),
+            unhex(
+                "18020000 02000000 10010000 02000000 00001000
+                 41000000 00000000 42420000 00000000 0001ea60"
+            )
+        );
+        for (ref_type, want) in [
+            (RefType::Object, "17000000 08000000"),
+            (RefType::Region, "17010000 0c000000"),
+        ] {
+            assert_eq!(encode(&Dtype::Reference { ref_type }), unhex(want));
+        }
+        assert_eq!(
+            encode(&vlen_str(Charset::Utf8)),
+            unhex("19010100 10000000 10000000 01000000 00000800")
+        );
+        assert_eq!(
+            encode(&vlen_str(Charset::Ascii)),
+            unhex("19010000 10000000 10000000 01000000 00000800")
+        );
+        assert_eq!(
+            encode(&Dtype::String {
+                fixed_len: Some(5),
+                charset: Charset::Utf8
+            }),
+            unhex("13110000 05000000")
+        );
+        assert_eq!(
+            encode(&enum_of(1, ByteOrder::Little, &[("FALSE", 0), ("TRUE", 1)])),
+            {
+                let mut body = vec![0; ElemType::Bool.nested_dt_body_size()];
+                write_nested_datatype_body(&mut body, 0, ElemType::Bool).expect("boolean");
+                body
+            }
+        );
+    }
+
+    #[test]
+    fn integers_of_every_width_keep_their_type() {
+        for size in 1..=8 {
+            for order in [ByteOrder::Little, ByteOrder::Big] {
+                for signed in [true, false] {
+                    encode(&Dtype::Int {
+                        size,
+                        signed,
+                        order,
+                    });
+                }
+            }
+        }
+        for size in [0, 9, 16] {
+            assert!(encode_dtype(&Dtype::Int {
+                size,
+                signed: true,
+                order: ByteOrder::Little
+            })
+            .is_err());
+        }
+        for size in [0, 1, 3, 10, 16] {
+            assert!(encode_dtype(&Dtype::Float {
+                size,
+                order: ByteOrder::Little
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn enumerations_are_checked() {
+        const LE: ByteOrder = ByteOrder::Little;
+        let refused = |dtype: &Dtype, want: &str| {
+            let err = encode_dtype(dtype).expect_err(want).to_string();
+            assert!(err.contains(want), "{err}");
+        };
+        refused(&enum_of(2, LE, &[]), "at least one member");
+        refused(&enum_of(2, LE, &[("A", 1), ("A", 2)]), "two members named");
+        refused(&enum_of(2, LE, &[("A", 1), ("B", 1)]), "like one before it");
+        refused(&enum_of(2, LE, &[("", 1)]), "must not be empty");
+        refused(&enum_of(2, LE, &[("A", 65536)]), "does not fit");
+        refused(&enum_of(2, LE, &[("A", -1)]), "does not fit");
+        refused(&enum_of(1, LE, &[("A", 128)]), "does not fit");
+        refused(
+            &Dtype::Enum {
+                base: Box::new(f64_dtype()),
+                members: vec![("A".into(), 1)],
+            },
+            "over an integer type",
+        );
+        // Every value of a 64-bit unsigned base has a form.
+        encode(&enum_of(8, ByteOrder::Big, &[("MAX", -1), ("ZERO", 0)]));
+        encode(&enum_of(3, ByteOrder::Big, &[("MAX", 0xFF_FFFF)]));
+    }
+
+    #[test]
+    fn depth_and_size_are_bounded() {
+        let nested = |levels: usize| (0..levels).fold(i32_dtype(), |t, _| vlen_of(t));
+        assert!(encode_dtype(&nested(MAX_DTYPE_DEPTH)).is_ok());
+        let err = encode_dtype(&nested(MAX_DTYPE_DEPTH + 1)).expect_err("too deep");
+        assert!(format!("{err}").contains("nested more than"), "{err}");
+
+        let wide = |n: usize| Dtype::Compound {
+            fields: (0..n)
+                .map(|i| field(&format!("m{i:05}"), i * 4, i32_dtype()))
+                .collect(),
+            size: n * 4,
+        };
+        // 8 bytes, then 52 per member.
+        assert!(encode_dtype(&wide(1260)).is_ok());
+        let err = encode_dtype(&wide(1261)).expect_err("over 64 KiB");
+        assert!(format!("{err}").contains("65528"), "{err}");
     }
 }

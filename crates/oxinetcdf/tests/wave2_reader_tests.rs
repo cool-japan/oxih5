@@ -234,3 +234,32 @@ fn item3_narrow_dtype_variables_round_trip_exactly() {
 
     cleanup(&path);
 }
+
+/// A variable whose values cannot be decoded is still a variable: it is listed
+/// with its shape and attributes, and reading it gives the error.
+#[test]
+fn a_variable_with_damaged_values_is_listed() {
+    let mut w = oxih5::FileWriter::new();
+    let values: Vec<i32> = (0..100).collect();
+    w.write_dataset_i32("good", &values, &[100]).unwrap();
+    w.write_dataset_i32("bad", &values, &[100]).unwrap();
+    w.write_string_attr("bad", "units", "K").unwrap();
+    w.set_deflate("bad", 6).unwrap();
+    let mut bytes = w.build_to_vec().unwrap();
+    let chunk = oxih5::File::open_from_bytes(&bytes)
+        .unwrap()
+        .chunk_locations("bad")
+        .unwrap()
+        .remove(0);
+    let at = chunk.address as usize;
+    bytes[at..at + chunk.size as usize].fill(0xFF);
+
+    let nc = NcFile::open_from_bytes(&bytes).unwrap();
+    let root = nc.root_group().unwrap();
+    let bad = root.variables.iter().find(|v| v.name == "bad").unwrap();
+    assert_eq!(bad.shape, [100]);
+    assert!(bad.attrs.iter().any(|a| a.name == "units"));
+    assert!(bad.read_i32(&nc).is_err());
+    let good = root.variables.iter().find(|v| v.name == "good").unwrap();
+    assert_eq!(good.read_i32(&nc).unwrap(), values);
+}

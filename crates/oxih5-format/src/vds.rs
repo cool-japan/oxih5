@@ -24,8 +24,8 @@
 //! Dataspace selection encoding (the `Selection Type` field, first 4 bytes LE):
 //!
 //! * `0` = none        (empty selection)
-//! * `1` = points      (explicit point list — not yet supported)
-//! * `2` = hyperslab   (regular hyperslab; version 1 and version 2 handled)
+//! * `1` = points      (explicit point list; versions 1 and 2)
+//! * `2` = hyperslab   (versions 1 to 3, regular or a list of blocks)
 //! * `3` = all         (the entire dataspace)
 
 use crate::hyperslab::{DimSelection, Hyperslab};
@@ -40,7 +40,145 @@ pub enum VdsSelection {
     /// only known once the corresponding dataset's dataspace is available.
     All,
     /// `H5S_SEL_HYPERSLABS` — a regular hyperslab, one [`DimSelection`] per rank.
+    /// A count or block of [`UNLIMITED`] goes on for as long as the data does.
     Hyperslab(Hyperslab),
+    /// `H5S_SEL_HYPERSLABS` that is not regular: disjoint blocks, each with its
+    /// first and last coordinates.
+    Blocks(Vec<(Vec<u64>, Vec<u64>)>),
+    /// `H5S_SEL_POINTS` — single elements, in the order in which they were
+    /// selected.
+    Points(Vec<Vec<u64>>),
+}
+
+/// A count, block size or dimension without an end.
+pub const UNLIMITED: u64 = u64::MAX;
+
+impl VdsSelection {
+    /// The dimension without an end and the selection there, if there is one.
+    pub fn unlimited(&self) -> Option<(usize, &DimSelection)> {
+        let Self::Hyperslab(h) = self else {
+            return None;
+        };
+        h.dims
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.count == UNLIMITED || d.block == UNLIMITED)
+    }
+
+    /// The selection within an extent of `size` in its unlimited dimension.
+    /// Any other selection stays as it is.
+    ///
+    /// The last block can be cut off by the end; then the result is a list of
+    /// blocks.
+    pub fn clipped(&self, size: u64) -> Self {
+        let (Some((at, d)), Self::Hyperslab(h)) = (self.unlimited(), self) else {
+            return self.clone();
+        };
+        if size <= d.start {
+            return Self::None;
+        }
+        let len = size - d.start;
+        let mut dims = h.dims.clone();
+        if d.block == UNLIMITED || d.block >= d.stride {
+            dims[at] = DimSelection {
+                start: d.start,
+                stride: 1,
+                count: 1,
+                block: len,
+            };
+            return Self::Hyperslab(Hyperslab { dims });
+        }
+        dims[at].count = len.div_ceil(d.stride);
+        let last = len - (dims[at].count - 1) * d.stride;
+        if last >= d.block {
+            return Self::Hyperslab(Hyperslab { dims });
+        }
+        let mut rest = dims.clone();
+        rest[at] = DimSelection {
+            start: d.start + (dims[at].count - 1) * d.stride,
+            stride: 1,
+            count: 1,
+            block: last,
+        };
+        dims[at].count -= 1;
+        let blocks = [dims, rest].iter().flat_map(|d| grid_blocks(d)).collect();
+        Self::Blocks(blocks)
+    }
+
+    /// The end in each dimension of what is selected, `None` for a selection
+    /// that has no coordinates of its own or no end.
+    pub fn bounds(&self) -> Option<Vec<u64>> {
+        fn largest<'a>(all: impl Iterator<Item = &'a Vec<u64>>) -> Option<Vec<u64>> {
+            all.cloned()
+                .reduce(|a, b| a.iter().zip(&b).map(|(x, y)| *x.max(y)).collect())
+                .map(|v| v.into_iter().map(|x| x.saturating_add(1)).collect())
+        }
+        match self {
+            Self::None | Self::All => None,
+            Self::Hyperslab(_) if self.unlimited().is_some() => None,
+            Self::Hyperslab(h) => h.dims.iter().map(dim_end).collect(),
+            Self::Blocks(b) => largest(b.iter().map(|(_, last)| last)),
+            Self::Points(p) => largest(p.iter()),
+        }
+    }
+}
+
+/// Where the selection in one dimension ends, `None` when that overflows.
+fn dim_end(d: &DimSelection) -> Option<u64> {
+    if d.count == 0 || d.block == 0 {
+        return Some(0);
+    }
+    (d.count - 1)
+        .checked_mul(d.stride)?
+        .checked_add(d.start)?
+        .checked_add(d.block)
+}
+
+/// The blocks of a regular selection, first and last coordinates of each.
+pub(crate) fn grid_blocks(dims: &[DimSelection]) -> Vec<(Vec<u64>, Vec<u64>)> {
+    let mut blocks = vec![(Vec::new(), Vec::new())];
+    for d in dims {
+        blocks = blocks
+            .iter()
+            .flat_map(|(first, last)| {
+                (0..d.count).map(move |k| {
+                    let start = d.start + k * d.stride;
+                    let mut block = (first.clone(), last.clone());
+                    block.0.push(start);
+                    block.1.push(start + d.block.saturating_sub(1));
+                    block
+                })
+            })
+            .collect();
+    }
+    blocks
+}
+
+/// How many positions of the unlimited dimension a selection has when its data
+/// ends at `size`.
+pub fn unlimited_len(d: &DimSelection, size: u64) -> u64 {
+    let Some(len) = size.checked_sub(d.start) else {
+        return 0;
+    };
+    if d.block == UNLIMITED || d.block >= d.stride {
+        len
+    } else {
+        len / d.stride * d.block + (len % d.stride).min(d.block)
+    }
+}
+
+/// The size at which an unlimited dimension has room for `len` positions of a
+/// selection; the inverse of [`unlimited_len`].
+pub fn unlimited_extent(d: &DimSelection, len: u64) -> u64 {
+    let used = if len == 0 {
+        return 0;
+    } else if d.block == UNLIMITED || d.block >= d.stride {
+        len
+    } else {
+        let (count, rest) = (len.div_ceil(d.block) - 1, (len - 1) % d.block + 1);
+        count.saturating_mul(d.stride).saturating_add(rest)
+    };
+    d.start.saturating_add(used)
 }
 
 /// A single VDS mapping entry: one source region → one virtual region.
@@ -102,10 +240,9 @@ pub fn parse_vds_block(block: &[u8], size_of_lengths: usize) -> Result<VdsMappin
         )));
     }
 
-    // Version 1 deduplicates repeated source filenames: each entry is prefixed
-    // by a 1-byte flag — `0` means an inline NUL-terminated filename follows,
-    // `1` means an 8-byte back-reference to an earlier entry's filename.  We
-    // keep the resolved filename of every entry so references can be resolved.
+    // Version 1 begins each entry with flags that say where the name of the
+    // source file is: in place, as a string (no flag); in an earlier entry,
+    // whose number follows (1); or nowhere, because it is this file (4).
     let mut entries = Vec::with_capacity(num_entries);
     let mut file_names: Vec<String> = Vec::with_capacity(num_entries);
     for _ in 0..num_entries {
@@ -123,9 +260,10 @@ pub fn parse_vds_block(block: &[u8], size_of_lengths: usize) -> Result<VdsMappin
                         ))
                     })?
                 }
+                4 => ".".to_string(),
                 other => {
                     return Err(OxiH5Error::Format(format!(
-                        "VDS block: unknown source-file flag {other}"
+                        "VDS block: unknown source-file flags {other}"
                     )))
                 }
             }
@@ -147,106 +285,109 @@ pub fn parse_vds_block(block: &[u8], size_of_lengths: usize) -> Result<VdsMappin
     Ok(VdsMapping { entries })
 }
 
-/// Enumerate the row-major *element* indices selected by `sel` within a
-/// dataspace of the given `shape`.
+/// The elements that `sel` selects in a dataspace of the given `shape`, as runs
+/// `(first element, number of elements)`.
 ///
-/// * [`VdsSelection::All`] selects every element (`0..product(shape)`).
-/// * [`VdsSelection::None`] selects nothing.
-/// * [`VdsSelection::Hyperslab`] enumerates its selected coordinates in
-///   row-major order (last dimension varying fastest), matching the order HDF5
-///   uses when pairing a source selection with a virtual selection.
+/// Elements are numbered in row-major order. The runs come in the order in which
+/// HDF5 pairs a source selection with a virtual one: row-major, except that
+/// points keep the order in which they were selected.
 ///
-/// The returned indices are element offsets (multiply by element size for bytes).
-pub fn selection_element_offsets(
+/// # Errors
+///
+/// [`OxiH5Error::Format`] when the selection does not fit into the shape.
+pub fn selection_runs(
     sel: &VdsSelection,
     shape: &[u64],
-) -> Result<Vec<usize>, OxiH5Error> {
-    let total: u64 = shape.iter().product();
-    match sel {
-        VdsSelection::None => Ok(Vec::new()),
-        VdsSelection::All => {
-            let n = usize::try_from(total)
-                .map_err(|_| OxiH5Error::Format("VDS: dataspace too large".into()))?;
-            Ok((0..n).collect())
-        }
-        VdsSelection::Hyperslab(hs) => {
-            if hs.dims.len() != shape.len() {
-                return Err(OxiH5Error::Format(format!(
-                    "VDS: selection rank {} does not match dataspace rank {}",
-                    hs.dims.len(),
-                    shape.len()
-                )));
-            }
-            // Row-major strides for the dataspace.
-            let rank = shape.len();
-            let mut strides = vec![1u64; rank];
-            for d in (0..rank.saturating_sub(1)).rev() {
-                strides[d] = strides[d + 1] * shape[d + 1];
-            }
-            // Selected coordinate list per dimension.
-            let per_dim: Vec<Vec<u64>> = hs
-                .dims
-                .iter()
-                .map(|ds| {
-                    let mut coords = Vec::new();
-                    for k in 0..ds.count {
-                        for j in 0..ds.block {
-                            coords.push(ds.start + k * ds.stride + j);
-                        }
-                    }
-                    coords
-                })
-                .collect();
-            // Validate bounds.
-            for (d, coords) in per_dim.iter().enumerate() {
-                if let Some(&max) = coords.iter().max() {
-                    if max >= shape[d] {
-                        return Err(OxiH5Error::Format(format!(
-                            "VDS: selection index {max} exceeds dimension {d} extent {}",
-                            shape[d]
-                        )));
-                    }
-                }
-            }
-            // Cartesian product in row-major order.
-            let count: usize = per_dim.iter().map(|c| c.len()).product();
-            let mut offsets = Vec::with_capacity(count);
-            let mut idx = vec![0usize; rank];
-            if per_dim.iter().any(|c| c.is_empty()) {
-                return Ok(offsets);
-            }
-            loop {
-                let mut lin = 0u64;
-                for d in 0..rank {
-                    lin += per_dim[d][idx[d]] * strides[d];
-                }
-                offsets.push(
-                    usize::try_from(lin)
-                        .map_err(|_| OxiH5Error::Format("VDS: offset overflow".into()))?,
-                );
-                // Increment the multi-index (last dim fastest).
-                let mut d = rank;
-                loop {
-                    if d == 0 {
-                        return Ok(offsets);
-                    }
-                    d -= 1;
-                    idx[d] += 1;
-                    if idx[d] < per_dim[d].len() {
-                        break;
-                    }
-                    idx[d] = 0;
-                }
-            }
+) -> Result<Vec<(usize, usize)>, OxiH5Error> {
+    let total = crate::limits::byte_len(shape, 1)?;
+    let rank = shape.len();
+    let mut strides = vec![1u64; rank];
+    for d in (1..rank).rev() {
+        strides[d - 1] = strides[d].saturating_mul(shape[d]);
+    }
+    if !matches!(sel, VdsSelection::None | VdsSelection::All) {
+        // Checked before anything is enumerated, so that no more is enumerated
+        // than the dataspace has.
+        let fits = match sel.bounds() {
+            Some(end) => end.len() == rank && end.iter().zip(shape).all(|(e, s)| e <= s),
+            None => matches!(sel, VdsSelection::Points(p) if p.is_empty()),
+        };
+        if !fits {
+            return Err(OxiH5Error::Format(format!(
+                "VDS: a selection does not fit into the extent {shape:?}"
+            )));
         }
     }
+    let at = |coords: &[u64]| -> u64 { coords.iter().zip(&strides).map(|(c, s)| c * s).sum() };
+
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    match sel {
+        VdsSelection::None => {}
+        VdsSelection::All => runs.push((0, total as u64)),
+        VdsSelection::Points(points) => runs.extend(points.iter().map(|p| (at(p), 1))),
+        VdsSelection::Hyperslab(h) => {
+            // Positions in one dimension times runs of the dimensions after it.
+            runs.push((0, 1));
+            for (d, stride) in h.dims.iter().zip(&strides).rev() {
+                let inner = std::mem::take(&mut runs);
+                let whole = inner.as_slice() == [(0, *stride)];
+                for k in 0..d.count {
+                    let start = d.start + k * d.stride;
+                    if whole {
+                        runs.push((start * stride, d.block * stride));
+                        continue;
+                    }
+                    for position in start..start + d.block {
+                        runs.extend(inner.iter().map(|(s, n)| (position * stride + s, *n)));
+                    }
+                }
+                join_runs(&mut runs);
+            }
+        }
+        VdsSelection::Blocks(blocks) => {
+            for (first, last) in blocks {
+                let dims: Vec<DimSelection> = first
+                    .iter()
+                    .zip(last)
+                    .map(|(&start, &last)| DimSelection {
+                        start,
+                        stride: 1,
+                        count: 1,
+                        block: (last + 1).saturating_sub(start),
+                    })
+                    .collect();
+                let block = VdsSelection::Hyperslab(Hyperslab { dims });
+                let part = selection_runs(&block, shape)?;
+                runs.extend(part.into_iter().map(|(s, n)| (s as u64, n as u64)));
+            }
+            runs.sort_unstable();
+        }
+    }
+    join_runs(&mut runs);
+    // The bounds were checked, so every number is below `total`.
+    Ok(runs
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(s, n)| (s as usize, n as usize))
+        .collect())
+}
+
+/// Make one run of runs that follow one another without a gap.
+fn join_runs(runs: &mut Vec<(u64, u64)>) {
+    runs.dedup_by(|next, run| {
+        let joined = run.0 + run.1 == next.0;
+        if joined {
+            run.1 += next.1;
+        }
+        joined
+    });
 }
 
 /// Parse one serialized dataspace selection starting at the reader's cursor.
 ///
 /// Every selection begins with `type: u32` then `version: u32` (HDF5's
 /// `UINT32ENCODE(type); UINT32ENCODE(version)` preamble).
-fn parse_selection(cur: &mut Reader<'_>) -> Result<VdsSelection, OxiH5Error> {
+pub(crate) fn parse_selection(cur: &mut Reader<'_>) -> Result<VdsSelection, OxiH5Error> {
     let sel_type = cur.u32()?;
     let version = cur.u32()?;
     match sel_type {
@@ -263,153 +404,173 @@ fn parse_selection(cur: &mut Reader<'_>) -> Result<VdsSelection, OxiH5Error> {
             Ok(VdsSelection::All)
         }
         2 => parse_hyperslab_selection(cur, version),
-        1 => Err(OxiH5Error::NotImplemented(
-            "VDS: point selections are not supported".into(),
-        )),
+        1 => parse_points(cur, version),
         other => Err(OxiH5Error::Format(format!(
             "VDS: unknown selection type {other}"
         ))),
     }
 }
 
-/// Parse a hyperslab dataspace selection (type 2) whose `type` and `version`
-/// words have already been consumed.
-///
-/// * Version 1 — classic: `reserved(4), length(4), rank(4), num_blocks(4)`,
-///   then a block list of `start[rank], end[rank]` (each value `u32`).
-/// * Version 3 — modern (what HDF5 ≥ 1.10 writes for VDS): `flags(1),
-///   enc_size(1), rank(4)`, then, for a *regular* hyperslab (flags bit 0 set),
-///   per-dimension `start, stride, count, block`, each `enc_size` bytes LE.
-fn parse_hyperslab_selection(
-    cur: &mut Reader<'_>,
-    version: u32,
-) -> Result<VdsSelection, OxiH5Error> {
-    match version {
-        1 => {
-            let _reserved = cur.u32()?;
-            let _length = cur.u32()?;
-            let rank = cur.u32()? as usize;
-            let num_blocks = cur.u32()? as usize;
-            parse_hyperslab_v1_blocks(cur, rank, num_blocks)
-        }
-        3 => {
-            let flags = cur.u8()?;
-            let enc_size = cur.u8()? as usize;
-            if !matches!(enc_size, 1 | 2 | 4 | 8) {
-                return Err(OxiH5Error::Format(format!(
-                    "VDS hyperslab v3: invalid encode size {enc_size}"
-                )));
-            }
-            let rank = cur.u32()? as usize;
-            if rank == 0 || rank > 32 {
-                return Err(OxiH5Error::Format(format!(
-                    "VDS hyperslab v3: implausible rank {rank}"
-                )));
-            }
-            // Bit 0 of `flags` marks a regular hyperslab; irregular selections
-            // store an explicit span tree we do not decode.
-            if flags & 0x01 == 0 {
-                return Err(OxiH5Error::NotImplemented(
-                    "VDS: irregular (non-regular) hyperslab selections are not supported".into(),
-                ));
-            }
-            let mut dims = Vec::with_capacity(rank);
-            for _ in 0..rank {
-                let start = cur.uint(enc_size)?;
-                let stride = cur.uint(enc_size)?;
-                let count = cur.uint(enc_size)?;
-                let block = cur.uint(enc_size)?;
-                dims.push(DimSelection {
-                    start,
-                    stride: stride.max(1),
-                    count,
-                    block,
-                });
-            }
-            Ok(VdsSelection::Hyperslab(Hyperslab { dims }))
-        }
-        other => Err(OxiH5Error::NotImplemented(format!(
-            "VDS hyperslab: unsupported selection info version {other}"
+/// The number of dimensions of a selection.
+fn parse_rank(cur: &mut Reader<'_>) -> Result<usize, OxiH5Error> {
+    match cur.u32()? {
+        rank @ 1..=32 => Ok(rank as usize),
+        rank => Err(OxiH5Error::Format(format!(
+            "VDS: a selection of rank {rank}"
         ))),
     }
 }
 
-/// Parse version-1 hyperslab block descriptors and fold them into a regular
-/// [`Hyperslab`].  Version 1 stores an explicit list of `(start, end)` blocks.
+/// The width in bytes of a selection's numbers.
+fn parse_width(cur: &mut Reader<'_>) -> Result<usize, OxiH5Error> {
+    match cur.u8()? {
+        width @ (2 | 4 | 8) => Ok(width.into()),
+        width => Err(OxiH5Error::Format(format!(
+            "VDS: a selection with numbers of {width} bytes"
+        ))),
+    }
+}
+
+/// `count` lists of `rank` coordinates, if the block can hold so many.
+fn parse_coordinates(
+    cur: &mut Reader<'_>,
+    count: u64,
+    rank: usize,
+    width: usize,
+) -> Result<Vec<Vec<u64>>, OxiH5Error> {
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|&n| n <= cur.remaining() / (rank * width))
+        .ok_or_else(|| {
+            OxiH5Error::Format(format!(
+                "VDS: {count} coordinates in the {} bytes left",
+                cur.remaining()
+            ))
+        })?;
+    (0..count)
+        .map(|_| (0..rank).map(|_| cur.uint(width)).collect())
+        .collect()
+}
+
+/// Parse a point selection whose `type` and `version` have been consumed.
 ///
-/// A single block collapses to a stride-1 selection.  Multiple *regular* blocks
-/// (equal spacing, equal size) collapse into a strided selection.  Irregular
-/// unions cannot be represented by a single regular [`Hyperslab`] and yield a
-/// typed `NotImplemented` error.
-fn parse_hyperslab_v1_blocks(
+/// * Version 1: `reserved(4), length(4), rank(4), count(4)`, then the
+///   coordinates of 4 bytes each.
+/// * Version 2: `width(1), rank(4), count(width)`, then the coordinates of
+///   `width` bytes each.
+fn parse_points(cur: &mut Reader<'_>, version: u32) -> Result<VdsSelection, OxiH5Error> {
+    let (width, rank) = match version {
+        1 => {
+            cur.take(8)?;
+            (4, parse_rank(cur)?)
+        }
+        2 => (parse_width(cur)?, parse_rank(cur)?),
+        other => {
+            return Err(OxiH5Error::NotImplemented(format!(
+                "VDS: point selection of version {other}"
+            )))
+        }
+    };
+    let count = cur.uint(width)?;
+    parse_coordinates(cur, count, rank, width).map(VdsSelection::Points)
+}
+
+/// Parse a hyperslab selection whose `type` and `version` have been consumed.
+///
+/// * Version 1: `reserved(4), length(4), rank(4), blocks(4)`, then the first
+///   and last coordinates of each block, 4 bytes each.
+/// * Version 2: `flags(1), length(4), rank(4)`, then `start, stride, count,
+///   block` of each dimension, 8 bytes each.
+/// * Version 3: `flags(1), width(1), rank(4)`, then with bit 0 of the flags the
+///   same as version 2, and without it a count of blocks and the blocks as in
+///   version 1, all numbers `width` bytes wide.
+fn parse_hyperslab_selection(
+    cur: &mut Reader<'_>,
+    version: u32,
+) -> Result<VdsSelection, OxiH5Error> {
+    let (regular, width, rank) = match version {
+        1 => {
+            cur.take(8)?;
+            (false, 4, parse_rank(cur)?)
+        }
+        2 => {
+            let flags = cur.u8()?;
+            cur.take(4)?;
+            (flags & 1 != 0, 8, parse_rank(cur)?)
+        }
+        3 => {
+            let flags = cur.u8()?;
+            let width = parse_width(cur)?;
+            (flags & 1 != 0, width, parse_rank(cur)?)
+        }
+        other => {
+            return Err(OxiH5Error::NotImplemented(format!(
+                "VDS: hyperslab selection of version {other}"
+            )))
+        }
+    };
+    if !regular {
+        let count = cur.uint(width)?;
+        return parse_blocks(cur, rank, count, width);
+    }
+    // All bits set stand for "unlimited", whatever the width.
+    let unlimited = u64::MAX >> (64 - 8 * width);
+    let widen = |n: u64| if n == unlimited { UNLIMITED } else { n };
+    let mut dims = Vec::with_capacity(rank);
+    for _ in 0..rank {
+        dims.push(DimSelection {
+            start: cur.uint(width)?,
+            stride: cur.uint(width)?.max(1),
+            count: widen(cur.uint(width)?),
+            block: widen(cur.uint(width)?),
+        });
+    }
+    Ok(VdsSelection::Hyperslab(Hyperslab { dims }))
+}
+
+/// Parse a list of blocks, first and last coordinates of each. Blocks that form
+/// a regular pattern become a regular hyperslab.
+fn parse_blocks(
     cur: &mut Reader<'_>,
     rank: usize,
-    num_blocks: usize,
+    count: u64,
+    width: usize,
 ) -> Result<VdsSelection, OxiH5Error> {
-    if rank == 0 || rank > 32 {
-        return Err(OxiH5Error::Format(format!(
-            "VDS hyperslab v1: implausible rank {rank}"
-        )));
-    }
-    if num_blocks == 0 {
+    if count == 0 {
         return Ok(VdsSelection::None);
     }
-    // `num_blocks` is a raw `u32` read straight off disk
-    // (`parse_hyperslab_selection`'s version-1 arm) with no upstream bound,
-    // so `Vec::with_capacity(num_blocks)` below would otherwise let a tiny
-    // attacker-controlled input request an up-front allocation of tens of
-    // gigabytes — an OOM found by fuzzing (`fuzz/fuzz_targets/fuzz_vds.rs`,
-    // on a 39-byte input) — the same "count field used unchecked as
-    // `Vec::with_capacity`" hazard already fixed for the Fixed Array
-    // chunk-index parser's element count. Each block needs at least
-    // `rank * 8` bytes (`start[rank]` + `end[rank]`, each a `u32`), so reject
-    // any count that could not possibly fit in what's left of the buffer
-    // before allocating for it.
-    let min_bytes_per_block = rank * 8;
-    if num_blocks > cur.remaining() / min_bytes_per_block {
+    let corners = parse_coordinates(cur, count.saturating_mul(2), rank, width)?;
+    let blocks: Vec<(Vec<u64>, Vec<u64>)> = corners
+        .chunks_exact(2)
+        .map(|c| (c[0].clone(), c[1].clone()))
+        .collect();
+    if let Some((first, last)) = blocks.iter().find(|(first, last)| {
+        first
+            .iter()
+            .zip(last)
+            .any(|(f, l)| f > l || *l == UNLIMITED)
+    }) {
         return Err(OxiH5Error::Format(format!(
-            "VDS hyperslab v1: block count {num_blocks} exceeds what fits in the remaining {} bytes",
-            cur.remaining()
+            "VDS: a block from {first:?} to {last:?}"
         )));
     }
-    // Read the blocks: each block is start[rank] then end[rank] (inclusive), all u32.
-    let mut blocks = Vec::with_capacity(num_blocks);
-    for _ in 0..num_blocks {
-        let mut start = Vec::with_capacity(rank);
-        for _ in 0..rank {
-            start.push(cur.u32()? as u64);
-        }
-        let mut end = Vec::with_capacity(rank);
-        for _ in 0..rank {
-            end.push(cur.u32()? as u64);
-        }
-        blocks.push((start, end));
-    }
-
-    if num_blocks == 1 {
-        let (start, end) = &blocks[0];
-        let dims = start
+    if let [(first, last)] = blocks.as_slice() {
+        let dims = first
             .iter()
-            .zip(end.iter())
-            .map(|(&s, &e)| DimSelection {
-                start: s,
+            .zip(last)
+            .map(|(&start, &last)| DimSelection {
+                start,
                 stride: 1,
-                count: e.saturating_sub(s) + 1,
-                block: 1,
+                count: 1,
+                block: last - start + 1,
             })
             .collect();
         return Ok(VdsSelection::Hyperslab(Hyperslab { dims }));
     }
-
-    // Multiple blocks that vary along exactly one dimension with constant
-    // spacing and constant block size collapse to a strided selection.
-    if let Some(hs) = fold_regular_blocks(&blocks, rank) {
-        return Ok(VdsSelection::Hyperslab(hs));
-    }
-
-    Err(OxiH5Error::NotImplemented(
-        "VDS: irregular multi-block hyperslab unions are not supported".into(),
-    ))
+    Ok(match fold_regular_blocks(&blocks, rank) {
+        Some(h) => VdsSelection::Hyperslab(h),
+        None => VdsSelection::Blocks(blocks),
+    })
 }
 
 /// Attempt to fold an explicit block list into a single regular hyperslab.
@@ -482,13 +643,13 @@ fn fold_regular_blocks(blocks: &[(Vec<u64>, Vec<u64>)], rank: usize) -> Option<H
 }
 
 /// A tiny bounds-checked little-endian cursor over the mapping block bytes.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
@@ -524,7 +685,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Read an unsigned integer of `width` bytes (little-endian).
-    fn uint(&mut self, width: usize) -> Result<u64, OxiH5Error> {
+    pub(crate) fn uint(&mut self, width: usize) -> Result<u64, OxiH5Error> {
         if width == 0 || width > 8 {
             return Err(OxiH5Error::Format(format!(
                 "VDS block: unsupported integer width {width}"
@@ -699,7 +860,7 @@ mod tests {
     //
     // `num_blocks` is a raw `u32` read straight off disk with no upstream
     // bound; before the fix, `Vec::with_capacity(num_blocks)` in
-    // `parse_hyperslab_v1_blocks` would try to reserve capacity for up to
+    // `parse_blocks` would try to reserve capacity for up to
     // `u32::MAX` `(Vec<u64>, Vec<u64>)` tuples, aborting the process with an
     // OOM well before any of those blocks were actually read from the
     // (tiny) input buffer. Found by fuzzing
@@ -710,7 +871,7 @@ mod tests {
     fn test_hyperslab_v1_num_blocks_implausible_rejected_not_oom() {
         let data: &[u8] = &[0u8; 8]; // far too small to hold even one block
         let mut cur = Reader::new(data);
-        let result = parse_hyperslab_v1_blocks(&mut cur, 2, u32::MAX as usize);
+        let result = parse_blocks(&mut cur, 2, u32::MAX.into(), 4);
         assert!(
             result.is_err(),
             "an implausible block count must return an error, not attempt a huge allocation"
@@ -737,63 +898,99 @@ mod tests {
         );
     }
 
+    fn slab(dims: &[(u64, u64, u64, u64)]) -> VdsSelection {
+        let dims = dims
+            .iter()
+            .map(|&(start, stride, count, block)| DimSelection {
+                start,
+                stride,
+                count,
+                block,
+            })
+            .collect();
+        VdsSelection::Hyperslab(Hyperslab { dims })
+    }
+
     #[test]
-    fn selection_offsets_all_and_hyperslab() {
-        // "all" over shape [2,3] → 0..6 in row-major order.
+    fn runs_are_row_major_and_as_long_as_possible() {
+        let runs = |sel: &VdsSelection, shape: &[u64]| selection_runs(sel, shape).expect("fits");
+        assert_eq!(runs(&VdsSelection::All, &[2, 3]), [(0, 6)]);
+        assert_eq!(runs(&VdsSelection::All, &[]), [(0, 1)]);
+        assert_eq!(runs(&VdsSelection::None, &[2, 3]), []);
+        assert_eq!(runs(&slab(&[(1, 1, 2, 1)]), &[6]), [(1, 2)]);
+        // Whole rows are one run, columns are one run per row.
         assert_eq!(
-            selection_element_offsets(&VdsSelection::All, &[2, 3]).unwrap(),
-            vec![0, 1, 2, 3, 4, 5]
+            runs(&slab(&[(1, 1, 2, 1), (0, 1, 3, 1)]), &[4, 3]),
+            [(3, 6)]
         );
-        // hyperslab start=1,count=2,block=1 on a length-6 axis → indices 1,2.
-        let hs = Hyperslab {
-            dims: vec![DimSelection {
-                start: 1,
-                stride: 1,
-                count: 2,
-                block: 1,
-            }],
-        };
+        let columns = slab(&[(0, 1, 2, 1), (0, 3, 2, 2)]);
+        assert_eq!(runs(&columns, &[2, 5]), [(0, 2), (3, 4), (8, 2)]);
+        // Blocks beside one another take turns, row by row.
+        let blocks = VdsSelection::Blocks(vec![(vec![0, 0], vec![1, 0]), (vec![0, 2], vec![0, 3])]);
+        assert_eq!(runs(&blocks, &[2, 4]), [(0, 1), (2, 3)]);
+        let points = VdsSelection::Points(vec![vec![1, 1], vec![0, 0], vec![0, 1]]);
+        assert_eq!(runs(&points, &[2, 4]), [(5, 1), (0, 2)]);
+    }
+
+    #[test]
+    fn a_selection_outside_the_extent_is_an_error() {
+        for sel in [
+            slab(&[(5, 1, 2, 1)]),
+            slab(&[(0, u64::MAX, 3, 1)]),
+            slab(&[(0, 1, UNLIMITED, 1)]),
+            slab(&[(0, 1, 1, 1), (0, 1, 1, 1)]),
+            VdsSelection::Points(vec![vec![6]]),
+            VdsSelection::Blocks(vec![(vec![0], vec![u64::MAX])]),
+        ] {
+            assert!(selection_runs(&sel, &[6]).is_err(), "{sel:?}");
+        }
+    }
+
+    #[test]
+    fn an_unlimited_selection_ends_where_the_data_does() {
+        // Two of every five from 1 on.
+        let sel = slab(&[(1, 5, UNLIMITED, 2)]);
+        let (_, d) = sel.unlimited().expect("unlimited");
+        for size in 0..30 {
+            let len = unlimited_len(d, size);
+            let runs = selection_runs(&sel.clipped(size), &[size]).expect("fits");
+            let selected: usize = runs.iter().map(|r| r.1).sum();
+            assert_eq!(selected as u64, len, "size {size}");
+            let extent = unlimited_extent(d, len);
+            assert!(extent <= size, "size {size}");
+            assert_eq!(unlimited_len(d, extent), len, "size {size}");
+        }
+        let all = slab(&[(3, 1, 1, UNLIMITED)]);
         assert_eq!(
-            selection_element_offsets(&VdsSelection::Hyperslab(hs), &[6]).unwrap(),
-            vec![1, 2]
+            selection_runs(&all.clipped(9), &[9]).expect("fits"),
+            [(3, 6)]
         );
     }
 
     #[test]
-    fn selection_offsets_2d_hyperslab_row_major() {
-        // Select column 1 of a [2,3] dataspace: rows 0..2, col 1 → offsets 1, 4.
-        let hs = Hyperslab {
-            dims: vec![
-                DimSelection {
-                    start: 0,
-                    stride: 1,
-                    count: 2,
-                    block: 1,
-                },
-                DimSelection {
-                    start: 1,
-                    stride: 1,
-                    count: 1,
-                    block: 1,
-                },
-            ],
-        };
-        assert_eq!(
-            selection_element_offsets(&VdsSelection::Hyperslab(hs), &[2, 3]).unwrap(),
-            vec![1, 4]
-        );
-    }
+    fn numbers_of_any_width_and_irregular_blocks_are_read() {
+        let mut v = [2u32, 3].map(u32::to_le_bytes).concat();
+        v.extend([0, 2]); // not regular, two bytes
+        v.extend(2u32.to_le_bytes());
+        for n in [2u16, 0, 0, 1, 2, 5, 7, 7, 9] {
+            v.extend(n.to_le_bytes());
+        }
+        let sel = parse_selection(&mut Reader::new(&v)).expect("blocks");
+        let blocks = vec![(vec![0, 0], vec![1, 2]), (vec![5, 7], vec![7, 9])];
+        assert_eq!(sel, VdsSelection::Blocks(blocks));
 
-    #[test]
-    fn selection_offsets_out_of_bounds_errors() {
-        let hs = Hyperslab {
-            dims: vec![DimSelection {
-                start: 5,
-                stride: 1,
-                count: 2,
-                block: 1,
-            }],
-        };
-        assert!(selection_element_offsets(&VdsSelection::Hyperslab(hs), &[6]).is_err());
+        let mut v = [2u32, 2].map(u32::to_le_bytes).concat();
+        v.push(1);
+        v.extend([32u32, 1].map(u32::to_le_bytes).concat());
+        for n in [4, 1, u64::MAX, 1] {
+            v.extend(n.to_le_bytes());
+        }
+        let sel = parse_selection(&mut Reader::new(&v)).expect("version 2");
+        assert_eq!(sel, slab(&[(4, 1, UNLIMITED, 1)]));
+
+        let mut v = [1u32, 1, 0, 24, 2, 2].map(u32::to_le_bytes).concat();
+        v.extend([3u32, 4, 0, 1].map(u32::to_le_bytes).concat());
+        let sel = parse_selection(&mut Reader::new(&v)).expect("points");
+        assert_eq!(sel, VdsSelection::Points(vec![vec![3, 4], vec![0, 1]]));
     }
 }

@@ -26,6 +26,8 @@ use std::collections::HashMap;
 use oxih5_core::{ByteOrder, CompoundField, Dtype, OxiH5Error, RefType};
 
 use crate::global_heap::GlobalHeap;
+use crate::numbers::{Form, StoredNumbers};
+use crate::vds::{self, Reader, VdsSelection};
 
 // ---------------------------------------------------------------------------
 // Public `Value` type — the decoded Rust representation of an HDF5 element
@@ -50,9 +52,12 @@ pub enum Value {
     /// Opaque bytes.
     Opaque(Vec<u8>),
     /// Object reference — absolute byte address of the target object header.
-    /// `u64::MAX` means undefined / null reference.
+    /// libhdf5 stores a null reference as 0; `u64::MAX` means undefined.
     ObjectRef(u64),
     /// Region reference — points to a dataset and a selection within it.
+    ///
+    /// A null region reference has the address 0 and
+    /// [`RegionSelection::None`].
     RegionRef {
         /// Absolute byte address of the referenced dataset's object header.
         dataset_addr: u64,
@@ -79,7 +84,14 @@ pub enum RegionSelection {
     /// Point list: each inner `Vec<u64>` is one point (one index per dimension).
     Points(Vec<Vec<u64>>),
     /// Hyperslab: each tuple is `(start, count)` per dimension.
+    ///
+    /// A selection of several blocks lists them one after another, so a block
+    /// of a dataset of rank `r` takes `r` tuples.
     Hyperslab(Vec<(u64, u64)>),
+    /// Every element of the dataset.
+    All,
+    /// No element at all.
+    None,
 }
 
 // ---------------------------------------------------------------------------
@@ -224,14 +236,10 @@ pub fn decode_vlen_sequences(
     let mut out = Vec::with_capacity(n_elems);
     let mut heap_cache: HashMap<u64, GlobalHeap> = HashMap::new();
 
-    // For vlen-of-vlen (and other variable-length base types), each element in
-    // the heap object is itself a 16-byte vlen reference.  We detect this by
-    // checking whether the base dtype has a fixed size; if not we use 16 bytes
-    // per element (the on-disk vlen reference footprint).
-    let base_size_opt = base_dtype.size();
-    let is_vlen_base = base_size_opt.is_none();
-    // For vlen bases, each nested element is stored as a 16-byte heap reference.
-    let elem_footprint = base_size_opt.unwrap_or(16);
+    // A variable-length base (vlen-of-vlen) is itself stored as a 16-byte
+    // reference; `stored_size` accounts for that at any nesting level.
+    let is_vlen_base = base_dtype.contains_vlen();
+    let elem_footprint = stored_size(base_dtype)?;
 
     for i in 0..n_elems {
         let ref_bytes = &data[i * 16..(i + 1) * 16];
@@ -318,6 +326,22 @@ pub fn decode_object_refs(data: &[u8], n_elems: usize) -> Result<Vec<u64>, OxiH5
     Ok(out)
 }
 
+/// Bytes one element of `dtype` occupies in the file.
+///
+/// Zero is rejected: only a damaged file declares it, and a zero stride would
+/// let any element count pass the "enough bytes?" checks below.
+fn stored_size(dtype: &Dtype) -> Result<usize, OxiH5Error> {
+    match dtype.stored_size() {
+        Some(0) => Err(OxiH5Error::Format(format!(
+            "datatype {dtype} has size zero"
+        ))),
+        Some(size) => Ok(size),
+        None => Err(OxiH5Error::Format(format!(
+            "size of datatype {dtype} overflows"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compound element decode
 // ---------------------------------------------------------------------------
@@ -333,11 +357,28 @@ pub fn decode_compound_element(
     heap_cache: &mut HashMap<u64, GlobalHeap>,
     depth: u32,
 ) -> Result<Value, OxiH5Error> {
+    decode_record(
+        file_data,
+        element_bytes,
+        fields,
+        &Form::Nothing,
+        heap_cache,
+        depth,
+    )
+}
+
+/// As [`decode_compound_element`], for a record whose numbers have a form.
+fn decode_record(
+    file_data: &[u8],
+    element_bytes: &[u8],
+    fields: &[CompoundField],
+    form: &Form,
+    heap_cache: &mut HashMap<u64, GlobalHeap>,
+    depth: u32,
+) -> Result<Value, OxiH5Error> {
     let mut decoded = Vec::with_capacity(fields.len());
     for field in fields {
-        // Variable-length fields in a compound are stored as 16-byte heap
-        // references on disk.  Use 16 as the field size when dtype.size() is None.
-        let field_size = field.dtype.size().unwrap_or(16);
+        let field_size = stored_size(&field.dtype)?;
         let field_end = field.offset.checked_add(field_size).ok_or_else(|| {
             OxiH5Error::Format(format!(
                 "compound field '{}': offset+size overflows",
@@ -353,7 +394,15 @@ pub fn decode_compound_element(
                 element_bytes.len()
             ))
         })?;
-        let val = decode_one_value(file_data, field_bytes, &field.dtype, heap_cache, depth)?;
+        let form = form.of_member(field.offset);
+        let val = decode_with(
+            file_data,
+            field_bytes,
+            &field.dtype,
+            form,
+            heap_cache,
+            depth,
+        )?;
         decoded.push((field.name.clone(), val));
     }
     Ok(Value::Compound(decoded))
@@ -362,7 +411,10 @@ pub fn decode_compound_element(
 /// Decode all elements of a compound dataset or attribute buffer.
 ///
 /// `data` contains `n_elems` packed elements, each of `elem_stride` bytes.
-/// When `elem_stride` is 0 it defaults to `dtype.size()` (no trailing padding).
+///
+/// Pass the record size, i.e. the `size` of [`Dtype::Compound`], as
+/// `elem_stride`.  `0` derives the stride from the fields alone, which is wrong
+/// for a record with padding after its last field.
 pub fn decode_compound(
     file_data: &[u8],
     data: &[u8],
@@ -377,9 +429,11 @@ pub fn decode_compound(
         // Compute from field layout: max(offset + field_size).
         let mut s = 0usize;
         for f in fields {
-            // Variable-length fields are stored as 16-byte heap references on disk.
-            let fsz = f.dtype.size().unwrap_or(16);
-            s = s.max(f.offset + fsz);
+            let end = f
+                .offset
+                .checked_add(stored_size(&f.dtype)?)
+                .ok_or_else(|| OxiH5Error::Format("compound decode: field end overflows".into()))?;
+            s = s.max(end);
         }
         s
     } else {
@@ -424,6 +478,52 @@ pub fn decode_compound(
 /// Maximum recursion depth for nested compound/array/vlen decode.
 const MAX_DECODE_DEPTH: u32 = 16;
 
+/// Decode elements of any type that lie one after the other in `data`, as many
+/// as there are.
+///
+/// # Errors
+///
+/// [`OxiH5Error::Format`] when `data` does not end with an element, and the
+/// errors of [`decode_one_value`].
+pub fn decode_values(
+    file_data: &[u8],
+    data: &[u8],
+    dtype: &Dtype,
+) -> Result<Vec<Value>, OxiH5Error> {
+    decode_stored_values(file_data, data, dtype, None)
+}
+
+/// As [`decode_values`], where the numbers in variable-length sequences may be
+/// stored in another form.
+///
+/// Those in `data` itself have to be ordinary ones, as
+/// [`StoredNumbers::widen`] makes them.
+///
+/// # Errors
+///
+/// Those of [`decode_values`] and [`StoredNumbers::widen`].
+pub fn decode_stored_values(
+    file_data: &[u8],
+    data: &[u8],
+    dtype: &Dtype,
+    stored: Option<&StoredNumbers>,
+) -> Result<Vec<Value>, OxiH5Error> {
+    let form = stored.map_or(&Form::Nothing, StoredNumbers::form);
+    let size = dtype.stored_size().filter(|&n| n > 0).ok_or_else(|| {
+        OxiH5Error::Format(format!("datatype {dtype} has no usable element size"))
+    })?;
+    if data.len() % size != 0 {
+        return Err(OxiH5Error::Format(format!(
+            "{} bytes are not a whole number of elements of {size}",
+            data.len()
+        )));
+    }
+    let mut heaps = HashMap::new();
+    data.chunks_exact(size)
+        .map(|element| decode_with(file_data, element, dtype, form, &mut heaps, 0))
+        .collect()
+}
+
 /// Decode a single HDF5 value of any type from the raw byte slice `bytes`.
 ///
 /// `bytes` must contain exactly `dtype.size()` bytes (for fixed-width types).
@@ -438,6 +538,18 @@ pub fn decode_one_value(
     file_data: &[u8],
     bytes: &[u8],
     dtype: &Dtype,
+    heap_cache: &mut HashMap<u64, GlobalHeap>,
+    depth: u32,
+) -> Result<Value, OxiH5Error> {
+    decode_with(file_data, bytes, dtype, &Form::Nothing, heap_cache, depth)
+}
+
+/// As [`decode_one_value`]; `form` is that of the numbers in sequences.
+fn decode_with(
+    file_data: &[u8],
+    bytes: &[u8],
+    dtype: &Dtype,
+    form: &Form,
     heap_cache: &mut HashMap<u64, GlobalHeap>,
     depth: u32,
 ) -> Result<Value, OxiH5Error> {
@@ -722,32 +834,13 @@ pub fn decode_one_value(
                 Ok(Value::ObjectRef(addr))
             }
             RefType::Region => {
-                // A region reference is 12 bytes on disk:
-                //   bytes [0..8]  — dataset object header address (u64 LE)
-                //   bytes [8..12] — heap reference offset (u32 LE), pointing into global heap
-                //                   where the serialised selection lives.
                 if bytes.len() < 12 {
                     return Err(OxiH5Error::Format(format!(
                         "region ref: need 12 bytes, got {}",
                         bytes.len()
                     )));
                 }
-                let dataset_addr = u64::from_le_bytes(
-                    bytes[0..8]
-                        .try_into()
-                        .map_err(|_| OxiH5Error::Format("region ref: dataset addr".into()))?,
-                );
-                let heap_offset = u32::from_le_bytes(
-                    bytes[8..12]
-                        .try_into()
-                        .map_err(|_| OxiH5Error::Format("region ref: heap offset".into()))?,
-                ) as u64;
-
-                let selection = parse_region_selection(file_data, heap_offset, heap_cache)?;
-                Ok(Value::RegionRef {
-                    dataset_addr,
-                    selection,
-                })
+                decode_region_ref(file_data, &bytes[..12], heap_cache)
             }
         },
 
@@ -770,9 +863,13 @@ pub fn decode_one_value(
 
         // ------------------------------------------------------------------ array
         Dtype::Array { base, dims } => {
-            // Variable-length base types are stored as 16-byte heap references.
-            let base_size = base.size().unwrap_or(16);
-            let n_elems: usize = dims.iter().product();
+            let base_size = stored_size(base)?;
+            let n_elems = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| {
+                    OxiH5Error::Format("array decode: element count overflows".into())
+                })?;
             let needed = n_elems.checked_mul(base_size).ok_or_else(|| {
                 OxiH5Error::Format("array decode: n_elems × base_size overflows".into())
             })?;
@@ -785,10 +882,11 @@ pub fn decode_one_value(
             let mut elems = Vec::with_capacity(n_elems);
             for i in 0..n_elems {
                 let elem = &bytes[i * base_size..(i + 1) * base_size];
-                elems.push(decode_one_value(
+                elems.push(decode_with(
                     file_data,
                     elem,
                     base,
+                    form.of_items(),
                     heap_cache,
                     depth + 1,
                 )?);
@@ -802,11 +900,9 @@ pub fn decode_one_value(
             if seq_len == 0 {
                 return Ok(Value::Sequence(vec![]));
             }
-            // Variable-length base types (vlen-of-vlen) are stored as 16-byte
-            // heap references; use 16 bytes as the element footprint in that case.
-            let base_size = base.size().unwrap_or(16);
+            let base_size = stored_size(base)?;
             let seq_len = seq_len as usize;
-            let raw = heap_object_bytes(file_data, heap_addr, obj_idx, heap_cache)?.to_vec();
+            let mut raw = heap_object_bytes(file_data, heap_addr, obj_idx, heap_cache)?.to_vec();
             let needed = seq_len.checked_mul(base_size).ok_or_else(|| {
                 OxiH5Error::Format(format!(
                     "vlen sequence: seq_len {seq_len} * base_size {base_size} overflows"
@@ -818,13 +914,17 @@ pub fn decode_one_value(
                     raw.len()
                 )));
             }
+            raw.truncate(needed);
+            raw.chunks_exact_mut(base_size)
+                .try_for_each(|item| form.of_items().widen(item))?;
             let mut elems = Vec::with_capacity(seq_len);
             for j in 0..seq_len {
                 let elem = &raw[j * base_size..(j + 1) * base_size];
-                elems.push(decode_one_value(
+                elems.push(decode_with(
                     file_data,
                     elem,
                     base,
+                    form.of_items(),
                     heap_cache,
                     depth + 1,
                 )?);
@@ -833,8 +933,8 @@ pub fn decode_one_value(
         }
 
         // ------------------------------------------------------------------ compound
-        Dtype::Compound { fields } => {
-            decode_compound_element(file_data, bytes, fields, heap_cache, depth + 1)
+        Dtype::Compound { fields, .. } => {
+            decode_record(file_data, bytes, fields, form, heap_cache, depth + 1)
         }
     }
 }
@@ -843,132 +943,94 @@ pub fn decode_one_value(
 // Region reference helpers
 // ---------------------------------------------------------------------------
 
-/// Parse a region selection from the global heap.
+/// Decode a 12-byte region reference.
 ///
-/// `heap_offset` is a u32 value from bytes 8–11 of the 12-byte region reference,
-/// cast to u64 and used as the absolute collection address.
-///
-/// The selection is stored in the heap collection at that address; the first
-/// object (index 1) contains the serialised selection:
 /// ```text
-///  0  4   version + type (type: 1=point, 2=hyperslab)
-///  4  4   unused/padding
-///  8  4   dimensionality (N)
-/// 12  4   unused
-/// 16  …   type-specific payload
+/// reference     heap collection address (u64)   object index (u32)
+/// heap object   dataset object header address (u64)
+///               dataspace selection, as `H5S_SELECT_SERIALIZE` writes it
 /// ```
-/// Point list payload: `N * ndim` × u64 point coordinates.
-/// Hyperslab payload:  `2 * N * ndim` × u64 → (start, count) per dim per block.
-fn parse_region_selection(
+///
+/// A collection address of 0 is a null reference.
+fn decode_region_ref(
     file_data: &[u8],
-    heap_offset: u64,
+    bytes: &[u8],
     heap_cache: &mut HashMap<u64, GlobalHeap>,
-) -> Result<RegionSelection, OxiH5Error> {
-    let sel_bytes = heap_object_bytes(file_data, heap_offset, 1, heap_cache)?.to_vec();
-
-    if sel_bytes.len() < 16 {
-        return Err(OxiH5Error::Format(format!(
-            "region ref selection: need at least 16 bytes, got {}",
-            sel_bytes.len()
-        )));
+) -> Result<Value, OxiH5Error> {
+    let mut cur = Reader::new(bytes);
+    let heap_addr = cur.uint(8)?;
+    let index = cur.uint(4)?;
+    if heap_addr == 0 {
+        return Ok(Value::RegionRef {
+            dataset_addr: 0,
+            selection: RegionSelection::None,
+        });
     }
-
-    // Bytes 0–1: version; bytes 2–3: type
-    let sel_type = u16::from_le_bytes(
-        sel_bytes[2..4]
-            .try_into()
-            .map_err(|_| OxiH5Error::Format("region ref: sel_type bytes".into()))?,
-    );
-    let ndim = u32::from_le_bytes(
-        sel_bytes[8..12]
-            .try_into()
-            .map_err(|_| OxiH5Error::Format("region ref: ndim bytes".into()))?,
-    ) as usize;
-
-    let payload = &sel_bytes[16..];
-
-    match sel_type {
-        1 => {
-            // Point list: first u32 = number of points, then ndim u64s per point.
-            if payload.len() < 4 {
-                return Err(OxiH5Error::Format(
-                    "region ref point list: missing count".into(),
-                ));
-            }
-            let n_points = u32::from_le_bytes(
-                payload[0..4]
-                    .try_into()
-                    .map_err(|_| OxiH5Error::Format("region ref: point count bytes".into()))?,
-            ) as usize;
-            let pt_data = &payload[4..];
-            let needed = n_points.saturating_mul(ndim).saturating_mul(8);
-            if pt_data.len() < needed {
-                return Err(OxiH5Error::Format(format!(
-                    "region ref point list: need {needed} bytes for {n_points} points × {ndim} dims, got {}",
-                    pt_data.len()
-                )));
-            }
-            let mut points = Vec::with_capacity(n_points);
-            for p in 0..n_points {
-                let mut coords = Vec::with_capacity(ndim);
-                for d in 0..ndim {
-                    let off = (p * ndim + d) * 8;
-                    let v = u64::from_le_bytes(
-                        pt_data[off..off + 8]
-                            .try_into()
-                            .map_err(|_| OxiH5Error::Format("region ref: point coord".into()))?,
-                    );
-                    coords.push(v);
+    let index = u16::try_from(index)
+        .map_err(|_| OxiH5Error::Format(format!("region ref: object index {index} too large")))?;
+    let object = heap_object_bytes(file_data, heap_addr, index, heap_cache)?;
+    let mut cur = Reader::new(object);
+    let dataset_addr = cur.uint(8)?;
+    let selection = match vds::parse_selection(&mut cur)? {
+        VdsSelection::None => RegionSelection::None,
+        VdsSelection::All => RegionSelection::All,
+        VdsSelection::Points(points) => RegionSelection::Points(points),
+        VdsSelection::Blocks(blocks) => blocks_to_hyperslab(&blocks)?,
+        VdsSelection::Hyperslab(slab) => {
+            let mut n_blocks = 1u64;
+            for dim in &slab.dims {
+                if dim.count == vds::UNLIMITED || dim.block == vds::UNLIMITED {
+                    return Err(OxiH5Error::NotImplemented(
+                        "region ref: a selection without an end".into(),
+                    ));
                 }
-                points.push(coords);
-            }
-            Ok(RegionSelection::Points(points))
-        }
-        2 => {
-            // Hyperslab: n_blocks blocks, each block = start(ndim u64) + count(ndim u64).
-            if payload.len() < 4 {
-                return Err(OxiH5Error::Format(
-                    "region ref hyperslab: missing block count".into(),
-                ));
-            }
-            let n_blocks = u32::from_le_bytes(
-                payload[0..4]
-                    .try_into()
-                    .map_err(|_| OxiH5Error::Format("region ref: block count bytes".into()))?,
-            ) as usize;
-            let hs_data = &payload[4..];
-            let needed = n_blocks
-                .saturating_mul(2)
-                .saturating_mul(ndim)
-                .saturating_mul(8);
-            if hs_data.len() < needed {
-                return Err(OxiH5Error::Format(format!(
-                    "region ref hyperslab: need {needed} bytes, got {}",
-                    hs_data.len()
-                )));
-            }
-            let mut slabs = Vec::with_capacity(n_blocks * ndim);
-            for b in 0..n_blocks {
-                for d in 0..ndim {
-                    let start_off = (b * 2 * ndim + d) * 8;
-                    let count_off = (b * 2 * ndim + ndim + d) * 8;
-                    let start =
-                        u64::from_le_bytes(hs_data[start_off..start_off + 8].try_into().map_err(
-                            |_| OxiH5Error::Format("region ref: hyperslab start".into()),
-                        )?);
-                    let count =
-                        u64::from_le_bytes(hs_data[count_off..count_off + 8].try_into().map_err(
-                            |_| OxiH5Error::Format("region ref: hyperslab count".into()),
-                        )?);
-                    slabs.push((start, count));
+                if dim.count == 0 || dim.block == 0 {
+                    return Err(OxiH5Error::Format("region ref: an empty block".into()));
+                }
+                n_blocks = n_blocks.saturating_mul(dim.count);
+                let last = (dim.count - 1).checked_mul(dim.stride);
+                let end = last
+                    .and_then(|v| v.checked_add(dim.start))
+                    .and_then(|v| v.checked_add(dim.block));
+                if end.is_none() {
+                    return Err(OxiH5Error::Format(
+                        "region ref: the selection overflows".into(),
+                    ));
                 }
             }
-            Ok(RegionSelection::Hyperslab(slabs))
+            if n_blocks > MAX_REGION_BLOCKS {
+                return Err(OxiH5Error::Format(format!(
+                    "region ref: {n_blocks} blocks, over the limit of {MAX_REGION_BLOCKS}"
+                )));
+            }
+            blocks_to_hyperslab(&vds::grid_blocks(&slab.dims))?
         }
-        other => Err(OxiH5Error::NotImplemented(format!(
-            "region ref: unknown selection type {other}"
-        ))),
+    };
+    Ok(Value::RegionRef {
+        dataset_addr,
+        selection,
+    })
+}
+
+/// Most blocks a regular selection is expanded into.  Its encoded size does not
+/// grow with the number of blocks, so a damaged file could ask for any number.
+const MAX_REGION_BLOCKS: u64 = 1 << 24;
+
+/// First and last coordinates to `(start, count)`, one block after another.
+fn blocks_to_hyperslab(blocks: &[(Vec<u64>, Vec<u64>)]) -> Result<RegionSelection, OxiH5Error> {
+    let mut slabs = Vec::new();
+    for (first, last) in blocks {
+        for (&start, &end) in first.iter().zip(last) {
+            let count = end
+                .checked_sub(start)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| {
+                    OxiH5Error::Format(format!("region ref: a block from {start} to {end}"))
+                })?;
+            slabs.push((start, count));
+        }
     }
+    Ok(RegionSelection::Hyperslab(slabs))
 }
 
 // ---------------------------------------------------------------------------
@@ -981,8 +1043,9 @@ fn parse_region_selection(
 /// raw element bytes (from `Dataset::data`), `fields` comes from
 /// `Dtype::Compound { fields }`, and `n_elems` = `Dataset::len()`.
 ///
-/// `elem_stride = 0` means "auto-compute from field layout".
-#[inline]
+/// `elem_stride` is the `size` of the [`Dtype::Compound`].  `0` means "work it
+/// out": `data.len() / n_elems` when that is exact and holds every field, so
+/// that padding after the last field is stepped over, else the field layout.
 pub fn decode_dataset_compound(
     file_data: &[u8],
     data: &[u8],
@@ -990,6 +1053,18 @@ pub fn decode_dataset_compound(
     n_elems: usize,
     elem_stride: usize,
 ) -> Result<Vec<Value>, OxiH5Error> {
+    let elem_stride = if elem_stride != 0 {
+        elem_stride
+    } else {
+        let mut fields_end = 0usize;
+        for f in fields {
+            fields_end = fields_end.max(f.offset.saturating_add(stored_size(&f.dtype)?));
+        }
+        match data.len().checked_div(n_elems) {
+            Some(exact) if data.len() % n_elems == 0 && exact >= fields_end => exact,
+            _ => 0,
+        }
+    };
     decode_compound(file_data, data, fields, n_elems, elem_stride)
 }
 
@@ -1540,82 +1615,81 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Slice 8a: region reference decode
+    // region references, as libhdf5 writes them
 
-    #[test]
-    fn test_decode_region_ref_points() {
-        // Build a GCOL at offset 0 with one object (index 1): the selection bytes
-        // Selection: type=1 (point), ndim=2, 1 point at (3, 7)
-        let mut sel = [0u8; 40];
-        sel[0] = 1; // version
-                    // sel[1] = 0
-        sel[2..4].copy_from_slice(&1u16.to_le_bytes()); // type = point list
-                                                        // sel[4..8] unused
-        sel[8..12].copy_from_slice(&2u32.to_le_bytes()); // ndim = 2
-                                                         // sel[12..16] unused
-                                                         // payload starts at offset 16
-        sel[16..20].copy_from_slice(&1u32.to_le_bytes()); // n_points = 1
-        sel[20..28].copy_from_slice(&3u64.to_le_bytes()); // point[0][0] = 3
-        sel[28..36].copy_from_slice(&7u64.to_le_bytes()); // point[0][1] = 7
-
-        let gcol = build_gcol_for_test(&[(1, &sel)]);
-
-        // 12-byte region reference: dataset_addr=0x1234, heap_offset pointing to gcol at 0
-        let mut ref_bytes = [0u8; 12];
-        ref_bytes[0..8].copy_from_slice(&0x1234u64.to_le_bytes()); // dataset addr
-        ref_bytes[8..12].copy_from_slice(&0u32.to_le_bytes()); // heap at offset 0
-
+    /// Decode one region reference to `selection`, which is stored as object 2
+    /// so that an ignored index would show.
+    fn decode_region(selection: &[u32]) -> Result<Value, OxiH5Error> {
+        let mut object = 0x320u64.to_le_bytes().to_vec();
+        object.extend(selection.iter().flat_map(|v| v.to_le_bytes()));
+        let mut file = vec![0u8; 8];
+        file.extend(build_gcol_for_test(&[(1, b"other"), (2, &object)]));
+        let mut reference = 8u64.to_le_bytes().to_vec();
+        reference.extend_from_slice(&2u32.to_le_bytes());
         let dtype = Dtype::Reference {
             ref_type: RefType::Region,
         };
-        let v = decode_one_value(&gcol, &ref_bytes, &dtype, &mut HashMap::new(), 0).unwrap();
+        decode_one_value(&file, &reference, &dtype, &mut HashMap::new(), 0)
+    }
 
-        if let Value::RegionRef {
-            dataset_addr,
-            selection: RegionSelection::Points(pts),
-        } = v
-        {
-            assert_eq!(dataset_addr, 0x1234);
-            assert_eq!(pts.len(), 1);
-            assert_eq!(pts[0], vec![3u64, 7u64]);
-        } else {
-            panic!("expected RegionRef with Points, got {:?}", v);
+    fn region(selection: RegionSelection) -> Value {
+        Value::RegionRef {
+            dataset_addr: 0x320,
+            selection,
         }
     }
 
+    /// The selections are the ones h5py 3.16 / libhdf5 2.0.0 wrote for a 4 × 6
+    /// dataset.
     #[test]
-    fn test_decode_region_ref_hyperslab() {
-        // Build GCOL with hyperslab selection: type=2, ndim=1, 1 block: start=5, count=10
-        let mut sel = [0u8; 40];
-        sel[0] = 1; // version
-        sel[2..4].copy_from_slice(&2u16.to_le_bytes()); // type = hyperslab
-        sel[8..12].copy_from_slice(&1u32.to_le_bytes()); // ndim = 1
-                                                         // payload at offset 16
-        sel[16..20].copy_from_slice(&1u32.to_le_bytes()); // n_blocks = 1
-        sel[20..28].copy_from_slice(&5u64.to_le_bytes()); // start[0] = 5
-        sel[28..36].copy_from_slice(&10u64.to_le_bytes()); // count[0] = 10
+    fn test_decode_region_refs_of_libhdf5() {
+        assert_eq!(
+            decode_region(&[2, 1, 0, 24, 2, 1, 1, 2, 2, 3]).unwrap(),
+            region(RegionSelection::Hyperslab(vec![(1, 2), (2, 2)]))
+        );
+        assert_eq!(
+            decode_region(&[1, 1, 0, 24, 2, 2, 0, 1, 3, 5]).unwrap(),
+            region(RegionSelection::Points(vec![vec![0, 1], vec![3, 5]]))
+        );
+        assert_eq!(
+            decode_region(&[2, 1, 0, 72, 2, 4, 0, 0, 0, 1, 0, 3, 0, 4, 2, 0, 2, 1, 2, 3, 2, 4])
+                .unwrap(),
+            region(RegionSelection::Hyperslab(vec![
+                (0, 1),
+                (0, 2),
+                (0, 1),
+                (3, 2),
+                (2, 1),
+                (0, 2),
+                (2, 1),
+                (3, 2),
+            ]))
+        );
+        assert_eq!(
+            decode_region(&[3, 1, 0, 0]).unwrap(),
+            region(RegionSelection::All)
+        );
+        assert_eq!(
+            decode_region(&[0, 1, 0, 0]).unwrap(),
+            region(RegionSelection::None)
+        );
+    }
 
-        let gcol = build_gcol_for_test(&[(1, &sel)]);
-
-        let mut ref_bytes = [0u8; 12];
-        ref_bytes[0..8].copy_from_slice(&0xABCD_u64.to_le_bytes());
-        // heap offset = 0
-
+    #[test]
+    fn test_decode_region_ref_null_and_damaged() {
         let dtype = Dtype::Reference {
             ref_type: RefType::Region,
         };
-        let v = decode_one_value(&gcol, &ref_bytes, &dtype, &mut HashMap::new(), 0).unwrap();
-
-        if let Value::RegionRef {
-            dataset_addr,
-            selection: RegionSelection::Hyperslab(slabs),
-        } = v
-        {
-            assert_eq!(dataset_addr, 0xABCD);
-            assert_eq!(slabs.len(), 1);
-            assert_eq!(slabs[0], (5u64, 10u64));
-        } else {
-            panic!("expected RegionRef with Hyperslab, got {:?}", v);
-        }
+        assert_eq!(
+            decode_one_value(&[], &[0u8; 12], &dtype, &mut HashMap::new(), 0).unwrap(),
+            Value::RegionRef {
+                dataset_addr: 0,
+                selection: RegionSelection::None
+            }
+        );
+        // A block that ends before it starts, and a count without coordinates.
+        assert!(decode_region(&[2, 1, 0, 16, 1, 1, 5, 3]).is_err());
+        assert!(decode_region(&[1, 1, 0, 8, 2, u32::MAX]).is_err());
+        assert!(decode_region(&[2]).is_err());
     }
 }

@@ -125,6 +125,22 @@ pub fn list_entries(
     btree_address: u64,
     heap_address: u64,
 ) -> Result<Vec<(String, SymTabLink)>, OxiH5Error> {
+    let all = list_all_entries(file_data, btree_address, heap_address)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(name, link)| Some((name, link.ok()?)))
+        .collect())
+}
+
+/// A name in a symbol table and what it leads to.
+type NamedEntry = (String, Result<SymTabLink, OxiH5Error>);
+
+/// [`list_entries`] with the errors of links that cannot be decoded.
+pub(crate) fn list_all_entries(
+    file_data: &[u8],
+    btree_address: u64,
+    heap_address: u64,
+) -> Result<Vec<NamedEntry>, OxiH5Error> {
     let local_heap = heap::parse(file_data, heap_address)?;
     let tree = btree::parse(file_data, btree_address)?;
 
@@ -136,9 +152,7 @@ pub fn list_entries(
             if name.is_empty() {
                 continue;
             }
-            if let Ok(link) = entry_to_link(entry, &local_heap) {
-                out.push((name.to_string(), link));
-            }
+            out.push((name.to_string(), entry_to_link(entry, &local_heap)));
         }
     }
     Ok(out)
@@ -182,6 +196,29 @@ pub fn list_new_style_links(
     object_header_addr: u64,
     ctx: &ParseContext,
 ) -> Result<Vec<ParsedLink>, OxiH5Error> {
+    new_style_links(file_data, object_header_addr, None, ctx)
+}
+
+/// The link called `name` of a new-style group, without reading the others when
+/// they are indexed.
+pub fn find_new_style_link(
+    file_data: &[u8],
+    object_header_addr: u64,
+    name: &str,
+    ctx: &ParseContext,
+) -> Result<Option<ParsedLink>, OxiH5Error> {
+    let links = new_style_links(file_data, object_header_addr, Some(name), ctx)?;
+    Ok(links.into_iter().find(|l| l.name == name))
+}
+
+/// The links of a new-style group; with a `wanted` name at least that one, if
+/// the group has it.
+fn new_style_links(
+    file_data: &[u8],
+    object_header_addr: u64,
+    wanted: Option<&str>,
+    ctx: &ParseContext,
+) -> Result<Vec<ParsedLink>, OxiH5Error> {
     let messages = crate::header::parse_messages(file_data, object_header_addr)?;
 
     // Collect directly-stored Link (0x0006) messages first.
@@ -191,14 +228,10 @@ pub fn list_new_style_links(
     for msg in &messages {
         match msg.msg_type {
             0x0006 => {
-                if let Ok(pl) = parse_link(&msg.data, ctx) {
-                    header_links.push(pl);
-                }
+                header_links.push(parse_link(&msg.data, ctx)?);
             }
             0x0002 => {
-                if let Ok(info) = parse_link_info(&msg.data, ctx) {
-                    link_info = Some(info);
-                }
+                link_info = Some(parse_link_info(&msg.data, ctx)?);
             }
             _ => {}
         }
@@ -210,26 +243,17 @@ pub fn list_new_style_links(
             (Some(fh_addr), Some(ni_addr)) => {
                 // T8: pass a borrow directly — no Arc or to_vec() copy.
                 let fh = FractalHeap::parse(file_data, fh_addr, ctx.size_of_offsets)?;
-                let hil = fh.heap_id_len();
-                let raw_ids = parse_name_index(file_data, ni_addr, hil)?;
-
-                let mut links = Vec::with_capacity(raw_ids.len());
-                for id in &raw_ids {
-                    let (heap_offset, obj_size) = match fh.parse_heap_id(id) {
-                        Ok(pair) => pair,
-                        Err(_) => continue,
-                    };
-                    if obj_size == 0 {
-                        continue;
-                    }
-                    let link_bytes = match fh.read_object(heap_offset, obj_size) {
-                        Ok(bytes) => bytes,
-                        Err(_) => continue,
-                    };
-                    if let Ok(pl) = parse_link(&link_bytes, ctx) {
-                        links.push(pl);
-                    }
-                }
+                let hash = wanted.map(crate::checksum::link_name_hash);
+                let mut raw_ids = parse_name_index(file_data, ni_addr, fh.heap_id_len(), hash)?;
+                // In the order of the heap, so that it decodes no block twice.
+                raw_ids.sort_by_cached_key(|id| fh.parse_heap_id(id).map_or(0, |(at, _)| at));
+                let mut links = raw_ids
+                    .iter()
+                    .map(|id| parse_link(&fh.object(id)?, ctx))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The index is in the order of a hash. Give the order in which
+                // the links were made, or else the order of their names.
+                links.sort_by(|a, b| (a.creation_order, &a.name).cmp(&(b.creation_order, &b.name)));
                 links
             }
             _ => Vec::new(),

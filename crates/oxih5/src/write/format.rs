@@ -11,9 +11,10 @@
 //! Every structure writer returns the number of bytes it owns, so callers can
 //! feed that straight into [`super::check_size`].
 
+use super::image::Buf;
 use oxih5_core::OxiH5Error;
 
-use super::btree_v1::{self, SNOD_MAX_ENTRIES, SNOD_PREFIX, SNOD_SIZE, STE_SIZE};
+use super::btree_v1::{self, NodeWidths, SNOD_PREFIX, STE_SIZE};
 use super::narrow;
 
 // ---------------------------------------------------------------------------
@@ -22,19 +23,19 @@ use super::narrow;
 
 /// Write a little-endian `u16` at `offset`.
 #[inline]
-pub(super) fn write_u16_le(buf: &mut [u8], offset: usize, val: u16) {
+pub(super) fn write_u16_le(buf: &mut dyn Buf, offset: usize, val: u16) {
     buf[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
 }
 
 /// Write a little-endian `u32` at `offset`.
 #[inline]
-pub(super) fn write_u32_le(buf: &mut [u8], offset: usize, val: u32) {
+pub(super) fn write_u32_le(buf: &mut dyn Buf, offset: usize, val: u32) {
     buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
 }
 
 /// Write a little-endian `u64` at `offset`.
 #[inline]
-pub(super) fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
+pub(super) fn write_u64_le(buf: &mut dyn Buf, offset: usize, val: u64) {
     buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
 }
 
@@ -43,7 +44,7 @@ pub(super) fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
 /// Body writers call this first so that the bytes they emit never depend on the
 /// caller having handed them a pre-zeroed buffer.
 #[inline]
-pub(super) fn fill_zero(buf: &mut [u8], start: usize, len: usize) {
+pub(super) fn fill_zero(buf: &mut dyn Buf, start: usize, len: usize) {
     buf[start..start + len].fill(0);
 }
 
@@ -52,7 +53,7 @@ pub(super) const MSG_HDR_SIZE: usize = 8;
 
 /// Write an 8-byte object header message header.
 pub(super) fn write_msg_header(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     offset: usize,
     msg_type: u16,
     body_size: u16,
@@ -76,7 +77,7 @@ pub(super) const SIGNATURE_SIZE: usize = 8;
 pub(super) const ROOT_OH_ADDR: usize = 96;
 
 /// Write the 8-byte HDF5 signature; returns bytes written.
-pub(super) fn write_signature(buf: &mut [u8]) -> usize {
+pub(super) fn write_signature(buf: &mut dyn Buf) -> usize {
     buf[0..SIGNATURE_SIZE].copy_from_slice(&[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]);
     SIGNATURE_SIZE
 }
@@ -109,7 +110,7 @@ const GROUP_INTERNAL_K_FIELD: u16 = as_u16(btree_v1::GROUP_INTERNAL_K);
 /// at [`ROOT_OH_ADDR`], whose symbol table message duplicates `btree_addr` and
 /// `heap_addr`.
 pub(super) fn write_superblock(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     btree_addr: usize,
     heap_addr: usize,
     eof_addr: u64,
@@ -156,7 +157,7 @@ pub(super) const HEAP_HEADER_SIZE: usize = 32;
 /// its total allocated size, and `used_size` how much of it is occupied — the
 /// free list starts at that offset.
 pub(super) fn write_local_heap(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     base: usize,
     data_addr: usize,
     data_size: usize,
@@ -214,7 +215,7 @@ pub(super) struct SnodEntry {
 }
 
 /// Write a SNOD holding `entries`; returns bytes written, always
-/// [`SNOD_SIZE`](super::btree_v1::SNOD_SIZE).
+/// those of a full node.
 ///
 /// Every SNOD in the file is emitted at that one fixed width, with the slots
 /// past `entries.len()` zero-filled, because libhdf5 sizes the image it reads
@@ -224,20 +225,22 @@ pub(super) struct SnodEntry {
 /// # Errors
 ///
 /// Returns `OxiH5Error::Format` if `entries` overruns
-/// [`SNOD_MAX_ENTRIES`](super::btree_v1::SNOD_MAX_ENTRIES), or if the entry
+/// the node, or if the entry
 /// count does not fit the 16-bit on-disk field.
 pub(super) fn write_snod(
-    buf: &mut [u8],
+    buf: &mut dyn Buf,
     snod_addr: usize,
+    widths: NodeWidths,
     entries: &[SnodEntry],
 ) -> Result<usize, OxiH5Error> {
-    if entries.len() > SNOD_MAX_ENTRIES {
+    let capacity = widths.snod;
+    if entries.len() > capacity {
         return Err(OxiH5Error::Format(format!(
-            "internal writer error: symbol table node holds {} entries, capacity {SNOD_MAX_ENTRIES}",
+            "internal writer error: symbol table node holds {} entries, capacity {capacity}",
             entries.len()
         )));
     }
-    let total = SNOD_SIZE;
+    let total = widths.snod_size();
     fill_zero(buf, snod_addr, total);
 
     buf[snod_addr..snod_addr + 4].copy_from_slice(b"SNOD");
@@ -289,6 +292,7 @@ pub(super) fn write_snod(
 
 #[cfg(test)]
 mod tests {
+    use super::btree_v1::{SNOD_MAX_ENTRIES, SNOD_SIZE};
     use super::*;
 
     #[test]
@@ -338,7 +342,7 @@ mod tests {
                 },
             },
         ];
-        let wrote = write_snod(&mut buf, 0, &entries).expect("write_snod");
+        let wrote = write_snod(&mut buf, 0, NodeWidths::DEFAULT, &entries).expect("write_snod");
         assert_eq!(wrote, SNOD_SIZE);
         assert_eq!(&buf[0..4], b"SNOD");
         assert_eq!(u16::from_le_bytes([buf[6], buf[7]]), 2);
@@ -364,7 +368,7 @@ mod tests {
                 link_value_offset: 24,
             },
         }];
-        write_snod(&mut buf, 0, &entries).expect("write_snod");
+        write_snod(&mut buf, 0, NodeWidths::DEFAULT, &entries).expect("write_snod");
 
         assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 16);
         assert_eq!(
@@ -390,6 +394,6 @@ mod tests {
                 value: SnodValue::Object(0),
             })
             .collect();
-        assert!(write_snod(&mut buf, 0, &entries).is_err());
+        assert!(write_snod(&mut buf, 0, NodeWidths::DEFAULT, &entries).is_err());
     }
 }

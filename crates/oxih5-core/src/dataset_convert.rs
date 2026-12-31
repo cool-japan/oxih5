@@ -98,16 +98,11 @@ pub fn f32_to_f16(value: f32) -> u16 {
 }
 
 impl Dataset {
-    /// Returns the byte size of a single element for fixed-width dtypes.
-    ///
-    /// Delegates to [`Dtype::size`] which handles all fixed-width types
-    /// (Int, Float, Bitfield, Opaque, fixed-length String, Reference, Enum,
-    /// Array, and Compound).  Variable-length types (VarLen, vlen String)
-    /// return `NotImplemented`.
+    /// Bytes from one element of `data` to the next, i.e. [`Dtype::stored_size`].
     pub(crate) fn dtype_size(&self) -> Result<usize, OxiH5Error> {
         self.dtype
-            .size()
-            .ok_or_else(|| OxiH5Error::NotImplemented(format!("dtype_size for {:?}", self.dtype)))
+            .stored_size()
+            .ok_or_else(|| OxiH5Error::Format(format!("size of datatype {} overflows", self.dtype)))
     }
 
     pub fn as_f32(&self) -> Result<Vec<f32>, OxiH5Error> {

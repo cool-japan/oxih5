@@ -27,9 +27,10 @@ use std::borrow::Cow;
 use oxih5_core::OxiH5Error;
 
 use super::chunked;
-use super::elem::VLEN_REF_SIZE;
+use super::elem::{fill_value_bytes, VLEN_REF_SIZE};
 use super::pad8;
-use super::tree::{DatasetDesc, Filter};
+use super::pipeline::{self, FilterDesc};
+use super::tree::DatasetDesc;
 
 /// One chunk's on-disk image.
 pub(super) struct ChunkImage<'a> {
@@ -39,6 +40,8 @@ pub(super) struct ChunkImage<'a> {
     /// output.  Borrowed when the whole dataset is one unfiltered chunk, which
     /// is the common case and copies nothing.
     pub(super) bytes: Cow<'a, [u8]>,
+    /// Bit *i* is set when filter *i* of the pipeline was left out.
+    pub(super) filter_mask: u32,
 }
 
 /// A dataset's data area.
@@ -50,6 +53,10 @@ pub(super) enum Payload<'a> {
         /// Number of references, one per string.
         count: usize,
     },
+    /// Chunks whose elements hold addresses in the global heap. That is behind
+    /// everything else, and the chunks behind it, because their size is only
+    /// known once they are complete and compressed; see [`complete`].
+    Later,
     /// One image per chunk, in the order the B-tree files them.
     Chunked(Vec<ChunkImage<'a>>),
 }
@@ -64,6 +71,7 @@ impl Payload<'_> {
         match self {
             Payload::Raw(bytes) => pad8(bytes.len()),
             Payload::VlenRefs { count } => pad8(count * VLEN_REF_SIZE),
+            Payload::Later => 0,
             Payload::Chunked(images) => images.iter().map(|i| pad8(i.bytes.len())).sum(),
         }
     }
@@ -83,6 +91,12 @@ pub(super) fn build<'a>(
     ds: &'a DatasetDesc,
     chunk_shape: &[usize],
 ) -> Result<Payload<'a>, OxiH5Error> {
+    if ds.virtual_mapping().is_some() {
+        return Ok(Payload::Raw(&[]));
+    }
+    if ds.chunked().is_some() && ds.has_heap_ids_or_addresses() {
+        return Ok(Payload::Later);
+    }
     // A variable-length dataset — strings or sequences — has no raw data area
     // at all: each element is a 16-byte reference into the file's global heap.
     if let Some(strings) = &ds.vlen_strings {
@@ -97,7 +111,23 @@ pub(super) fn build<'a>(
         return Ok(Payload::Raw(&ds.raw));
     }
 
+    complete(ds, chunk_shape, Cow::Borrowed(&ds.raw))
+}
+
+/// Cut `raw`, the elements of `ds`, into chunks and filter them.
+///
+/// # Errors
+///
+/// As [`build`].
+pub(super) fn complete<'a>(
+    ds: &DatasetDesc,
+    chunk_shape: &[usize],
+    raw: Cow<'a, [u8]>,
+) -> Result<Payload<'a>, OxiH5Error> {
     let elem_size = ds.elem_size();
+    let filters = pipeline::resolve(ds, chunk_shape)?;
+    // Without a fill value of its own, a dataset is filled with zeros.
+    let fill = fill_value_bytes(&ds.attrs);
     let origins = chunked::chunk_origins(&ds.shape, chunk_shape);
     // One chunk that is exactly the dataset needs no rearranging, so it is
     // borrowed rather than rebuilt.  `cut_tile` would produce the same bytes.
@@ -106,61 +136,60 @@ pub(super) fn build<'a>(
     let mut images = Vec::with_capacity(origins.len());
     for offsets in origins {
         let tile: Cow<'a, [u8]> = if verbatim {
-            Cow::Borrowed(ds.raw.as_slice())
+            raw.clone()
         } else {
             Cow::Owned(cut_tile(
-                &ds.raw,
+                &raw,
                 &ds.shape,
                 chunk_shape,
                 &offsets,
                 elem_size,
+                fill,
             ))
         };
-        let bytes = match ds.filter {
-            None => tile,
-            Some(filter) => Cow::Owned(apply_write_pipeline(&tile, &filter, elem_size)?),
+        let (bytes, filter_mask) = if filters.is_empty() {
+            (tile, 0)
+        } else {
+            let (bytes, mask) = apply_write_pipeline(&tile, &filters)?;
+            (Cow::Owned(bytes), mask)
         };
-        images.push(ChunkImage { offsets, bytes });
+        images.push(ChunkImage {
+            offsets,
+            bytes,
+            filter_mask,
+        });
     }
     Ok(Payload::Chunked(images))
 }
 
-/// Run one tile through the dataset's filter pipeline, in the order libhdf5
-/// applies filters on write — shuffle, then deflate, then fletcher32.
+/// Run one tile through `filters`, in the order they are listed. The second
+/// result is the chunk's filter mask: bit *i* is set when filter *i* was left
+/// out.
 ///
-/// That order is not a preference: a reader inverts a pipeline in the reverse
-/// of the order the message lists it, so the bytes a filter produces here must
-/// be the bytes the *next* filter in the message reads.  It is also the exact
-/// order h5py records (shuffle id 2, deflate id 1, fletcher32 id 3), so a file
-/// this produces reads back the same values in h5py and in oxih5's own reader.
-/// fletcher32 comes last so its checksum covers the compressed bytes actually
-/// stored on disk, which is what lets a reader detect corruption before it
-/// spends work decompressing.
+/// A reader undoes the filters in reverse, so that fletcher32, always the last,
+/// checks the bytes on disk before anything else is done with them.
+///
+/// Only szip is ever left out: like libhdf5, this skips it for a chunk that it
+/// would enlarge. The other filters are kept even then, as libhdf5 does.
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format` if the shuffle element size does not divide the
-/// tile or the deflate level is out of range, and `OxiH5Error::Corrupted` if
-/// the deflate encoder itself fails — all straight from `oxih5_format::filters`.
-fn apply_write_pipeline(
+/// `OxiH5Error::Format` if a filter's parameters do not suit the tile, and
+/// `OxiH5Error::Corrupted` if the deflate encoder itself fails — all straight
+/// from `oxih5_format`.
+pub(super) fn apply_write_pipeline(
     tile: &[u8],
-    filter: &Filter,
-    elem_size: usize,
-) -> Result<Vec<u8>, OxiH5Error> {
-    use oxih5_format::filters;
-
-    let mut data = if filter.shuffle {
-        filters::shuffle(tile, elem_size)?
-    } else {
-        tile.to_vec()
-    };
-    if let Some(level) = filter.deflate {
-        data = filters::deflate_compress(&data, level)?;
+    filters: &[FilterDesc],
+) -> Result<(Vec<u8>, u32), OxiH5Error> {
+    let mut data = Cow::Borrowed(tile);
+    let mut mask = 0;
+    for (i, filter) in filters.iter().enumerate() {
+        match filter.encode(&data)? {
+            Some(encoded) => data = Cow::Owned(encoded),
+            None => mask |= 1 << i,
+        }
     }
-    if filter.fletcher32 {
-        data = filters::append_fletcher32(&data);
-    }
-    Ok(data)
+    Ok((data.into_owned(), mask))
 }
 
 /// Reserve the payload's file space, advancing `current` past it; returns the
@@ -190,46 +219,53 @@ fn strides(dims: &[usize]) -> Vec<usize> {
 
 /// Copy the chunk at `origin` out of `raw` as a **full-size** tile.
 ///
-/// An edge chunk is stored at its full declared volume with the fill value —
-/// zero, which is what this writer's fill-value message declares — in the part
-/// that hangs over the dataset boundary.  Storing a short tile instead would
-/// make the chunk's element count disagree with the chunk dimensions in the
-/// layout message, and a reader that trusts the layout would read the next
-/// chunk's data as this one's trailing elements.
+/// An edge chunk is stored at its full declared volume, with `fill`, one
+/// element, in the part that hangs over the dataset boundary: that is what a
+/// reader finds there once the dataset grows. Storing a short tile instead
+/// would make the chunk's element count disagree with the chunk dimensions in
+/// the layout message.
 fn cut_tile(
     raw: &[u8],
     shape: &[usize],
     chunk_shape: &[usize],
     origin: &[u64],
     elem_size: usize,
+    fill: Option<&[u8]>,
 ) -> Vec<u8> {
     let volume: usize = chunk_shape.iter().product();
-    let mut tile = vec![0u8; volume * elem_size];
-    let dataset_strides = strides(shape);
-    let chunk_strides = strides(chunk_shape);
-
-    for flat in 0..volume {
-        let mut rest = flat;
-        let mut source = 0usize;
-        let mut inside = true;
-        for d in 0..chunk_shape.len() {
-            let local = rest / chunk_strides[d];
-            rest %= chunk_strides[d];
-            let absolute = origin[d] as usize + local;
-            if absolute >= shape[d] {
-                inside = false;
-                break;
-            }
-            source += absolute * dataset_strides[d];
+    let size = volume * elem_size;
+    let mut tile = match fill {
+        Some(fill) if fill.len() == elem_size && fill.iter().any(|&b| b != 0) => {
+            fill.repeat(volume)
         }
-        if !inside {
-            continue;
+        _ => vec![0u8; size],
+    };
+    let Some(last) = chunk_shape.len().checked_sub(1) else {
+        return tile;
+    };
+    let (dataset_strides, chunk_strides) = (strides(shape), strides(chunk_shape));
+    // How much of the tile lies inside the dataset; rows of the last dimension
+    // are copied whole.
+    let inside: Vec<usize> = (0..=last)
+        .map(|d| chunk_shape[d].min(shape[d].saturating_sub(origin[d] as usize)))
+        .collect();
+    let row = inside[last] * elem_size;
+    let rows: usize = inside[..last].iter().product();
+    for flat in 0..rows {
+        let (mut rest, mut from, mut to) = (flat, origin[last] as usize, 0);
+        for d in (0..last).rev() {
+            let local = rest % inside[d];
+            rest /= inside[d];
+            from += (origin[d] as usize + local) * dataset_strides[d];
+            to += local * chunk_strides[d];
         }
-        let (from, to) = (source * elem_size, flat * elem_size);
+        let (from, to) = (from * elem_size, to * elem_size);
         // Both ends are in range by construction; guarded so that a future
         // change to the geometry cannot turn a mistake into a panic.
-        if from + elem_size <= raw.len() && to + elem_size <= tile.len() {
-            tile[to..to + elem_size].copy_from_slice(&raw[from..from + elem_size]);
+        if let (Some(source), Some(target)) =
+            (raw.get(from..from + row), tile.get_mut(to..to + row))
+        {
+            target.copy_from_slice(source);
         }
     }
     tile
@@ -239,7 +275,8 @@ fn cut_tile(
 mod tests {
     use super::*;
     use crate::write::elem::ElemType;
-    use crate::write::tree::Storage;
+    use crate::write::refs::ValueRefs;
+    use crate::write::tree::{Filter, MaxShape, Storage};
 
     fn dataset(
         shape: &[usize],
@@ -258,6 +295,7 @@ mod tests {
             dtype: None,
             vlen_strings: None,
             vlen_seqs: None,
+            refs: ValueRefs::default(),
             creation_order: 0,
         }
     }
@@ -276,7 +314,7 @@ mod tests {
             raw,
             Storage::Chunked {
                 chunk_shape: Vec::new(),
-                unlimited_dim0: false,
+                max_shape: MaxShape::Fixed,
             },
             filter,
         )
@@ -320,26 +358,26 @@ mod tests {
     fn edge_tiles_are_full_size_and_zero_padded() {
         // 1-D: 7 elements, chunks of 3 → [0,1,2] [3,4,5] [6,_,_]
         let raw: Vec<u8> = (1..=7u8).collect();
-        assert_eq!(cut_tile(&raw, &[7], &[3], &[0], 1), vec![1, 2, 3]);
-        assert_eq!(cut_tile(&raw, &[7], &[3], &[3], 1), vec![4, 5, 6]);
-        assert_eq!(cut_tile(&raw, &[7], &[3], &[6], 1), vec![7, 0, 0]);
+        assert_eq!(cut_tile(&raw, &[7], &[3], &[0], 1, None), vec![1, 2, 3]);
+        assert_eq!(cut_tile(&raw, &[7], &[3], &[3], 1, None), vec![4, 5, 6]);
+        assert_eq!(cut_tile(&raw, &[7], &[3], &[6], 1, None), vec![7, 0, 0]);
 
         // 2-D: shape [3, 3] of 1..9, chunks of [2, 2].
         let raw: Vec<u8> = (1..=9u8).collect();
         assert_eq!(
-            cut_tile(&raw, &[3, 3], &[2, 2], &[0, 0], 1),
+            cut_tile(&raw, &[3, 3], &[2, 2], &[0, 0], 1, None),
             vec![1, 2, 4, 5]
         );
         assert_eq!(
-            cut_tile(&raw, &[3, 3], &[2, 2], &[0, 2], 1),
+            cut_tile(&raw, &[3, 3], &[2, 2], &[0, 2], 1, None),
             vec![3, 0, 6, 0]
         );
         assert_eq!(
-            cut_tile(&raw, &[3, 3], &[2, 2], &[2, 0], 1),
+            cut_tile(&raw, &[3, 3], &[2, 2], &[2, 0], 1, None),
             vec![7, 8, 0, 0]
         );
         assert_eq!(
-            cut_tile(&raw, &[3, 3], &[2, 2], &[2, 2], 1),
+            cut_tile(&raw, &[3, 3], &[2, 2], &[2, 2], 1, None),
             vec![9, 0, 0, 0]
         );
     }
@@ -350,11 +388,11 @@ mod tests {
         // Three u32 values 0x01020304, 0x05060708, 0x090a0b0c.
         let raw: Vec<u8> = vec![4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9];
         assert_eq!(
-            cut_tile(&raw, &[3], &[2], &[0], 4),
+            cut_tile(&raw, &[3], &[2], &[0], 4, None),
             vec![4, 3, 2, 1, 8, 7, 6, 5]
         );
         assert_eq!(
-            cut_tile(&raw, &[3], &[2], &[2], 4),
+            cut_tile(&raw, &[3], &[2], &[2], 4, None),
             vec![12, 11, 10, 9, 0, 0, 0, 0],
             "the overhang is fill, not the neighbouring element"
         );
@@ -405,12 +443,20 @@ mod tests {
             (false, Some(9), true),
             (true, Some(6), true),
         ] {
-            let filter = Filter {
-                shuffle,
-                deflate,
-                fletcher32,
-            };
-            let stored = apply_write_pipeline(&tile, &filter, elem_size).expect("write pipeline");
+            let mut ds = chunked_desc(
+                &[8],
+                Vec::new(),
+                Some(Filter {
+                    shuffle,
+                    deflate,
+                    fletcher32,
+                    ..Filter::default()
+                }),
+            );
+            ds.elem_type = ElemType::I32;
+            let descs = pipeline::resolve(&ds, &[8]).expect("filters");
+            let (stored, mask) = apply_write_pipeline(&tile, &descs).expect("write pipeline");
+            assert_eq!(mask, 0);
 
             // Build the matching forward-order pipeline the reader expects.
             let mut filters = Vec::new();
@@ -578,27 +624,16 @@ mod tests {
         assert!(format!("{err}").contains("out of range"), "{err}");
     }
 
-    /// A vlen-string dataset must be refused, not accepted and then unreadable.
-    ///
-    /// `reject_vlen_incompatible_filters` on the read side declines to decode a
-    /// filtered vlen dataset, so a writer that accepted this would produce a
-    /// file only it could not read back — the worst possible outcome, because
-    /// nothing fails until the data is needed.
+    /// The chunks of variable-length strings hold references into the global
+    /// heap, and are only compressed once that is placed.
     #[test]
-    fn w1e_vlen_string_deflate_rejected() {
+    fn w1e_vlen_strings_can_be_deflated() {
         let mut w = crate::FileWriter::new();
         w.create_vlen_string_dataset("labels", &["alpha", "beta"])
             .expect("labels");
-        let err = w
-            .set_deflate("labels", 6)
-            .expect_err("a vlen-string dataset cannot be filtered");
-        assert!(
-            format!("{err}").contains("global-heap references"),
-            "the error must say why, not just that: {err}"
-        );
+        w.set_deflate("labels", 6).expect("deflate");
 
-        // The refusal leaves the dataset exactly as it was.
-        let tmp = std::env::temp_dir().join("oxih5_test_w1e_vlen_unfiltered.h5");
+        let tmp = std::env::temp_dir().join("oxih5_test_w1e_vlen_deflated.h5");
         w.build(&tmp).expect("build");
         let f = crate::File::open(&tmp).expect("open");
         let _ = std::fs::remove_file(&tmp);
@@ -798,5 +833,23 @@ mod tests {
         assert_eq!(addrs, vec![100, 108, 116]);
         assert_eq!(current, 100 + payload.data_size());
         assert_eq!(current, 124);
+    }
+
+    /// The part of an edge chunk outside the dataset holds the fill value, in
+    /// every dimension.
+    #[test]
+    fn edge_tiles_are_completed_with_the_fill_value() {
+        let raw: Vec<u8> = (1..=15).collect();
+        let tile = |origin: &[u64], fill| cut_tile(&raw, &[5, 3], &[2, 2], origin, 1, fill);
+        assert_eq!(tile(&[0, 0], Some(&[9][..])), [1, 2, 4, 5]);
+        assert_eq!(tile(&[2, 2], Some(&[9][..])), [9, 9, 12, 9]);
+        assert_eq!(tile(&[4, 2], Some(&[99][..])), [15, 99, 99, 99]);
+        assert_eq!(tile(&[4, 2], None), [15, 0, 0, 0]);
+        let cube: Vec<u8> = (0..27).collect();
+        let corner = cut_tile(&cube, &[3, 3, 3], &[2, 2, 2], &[2, 0, 2], 1, Some(&[77]));
+        assert_eq!(corner, [20, 77, 23, 77, 77, 77, 77, 77]);
+        // Elements of two bytes.
+        let words = cut_tile(&raw[..6], &[3], &[2], &[2], 2, Some(&[7, 8]));
+        assert_eq!(words, [5, 6, 7, 8]);
     }
 }

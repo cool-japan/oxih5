@@ -16,7 +16,7 @@
 //! [`lookup3`] is Bob Jenkins' `hashlittle` verbatim, restricted to the
 //! little-endian byte-at-a-time form so that it produces identical results on
 //! every target rather than only on a little-endian one.  It is pinned against
-//! bytes libhdf5 2.0.0 actually wrote — see [`tests`].
+//! bytes libhdf5 2.0.0 actually wrote — see the unit tests.
 
 /// Rotate `x` left by `k` bits (`0 < k < 32`).
 #[inline]
@@ -86,7 +86,7 @@ fn le_word(bytes: &[u8]) -> u32 {
 ///
 /// This is `H5_checksum_lookup3`, which is in turn `H5_checksum_metadata` for
 /// every version-2 structure HDF5 writes.
-pub(super) fn lookup3(key: &[u8], initval: u32) -> u32 {
+pub fn lookup3(key: &[u8], initval: u32) -> u32 {
     let seed = 0xdead_beefu32
         .wrapping_add(key.len() as u32)
         .wrapping_add(initval);
@@ -117,12 +117,12 @@ pub(super) fn lookup3(key: &[u8], initval: u32) -> u32 {
 }
 
 /// The checksum HDF5 stores in a version-2 metadata structure.
-pub(super) fn metadata_checksum(bytes: &[u8]) -> u32 {
+pub fn metadata_checksum(bytes: &[u8]) -> u32 {
     lookup3(bytes, 0)
 }
 
 /// The 4-byte key a link takes in a type-5 (link name) version-2 B-tree.
-pub(super) fn link_name_hash(name: &str) -> u32 {
+pub fn link_name_hash(name: &str) -> u32 {
     lookup3(name.as_bytes(), 0)
 }
 

@@ -1,10 +1,4 @@
-//! Link resolution: soft links, external links, and soft→external chains.
-//!
-//! Extracted from `lib.rs` to keep individual source files under the 2000-line
-//! limit.  These helpers navigate groups of **either** storage style and open
-//! external HDF5 files referenced by external links.
-//!
-//! # Why one resolver for both group styles
+//! Finding objects by path.
 //!
 //! HDF5 has two unrelated ways to store a group's members:
 //!
@@ -18,17 +12,17 @@
 //!   value is a path stored in the group's local heap.
 //!
 //! A path may cross groups of both styles, and a soft link's target is just a
-//! path — so following one requires navigation that does not care which style
-//! each group along the way uses.  [`GroupRef`] erases that difference and
-//! [`lookup_child`] is the single per-segment step every resolver here builds
-//! on.
+//! path.  [`GroupRef`] erases the difference, [`lookup_child`] is one step of a
+//! path, [`resolve_path_target`] walks a path within a file, and
+//! [`File::locate`] goes on into other files where external links lead there.
 
-use oxih5_core::{Dataset, Dtype, OxiH5Error};
-use oxih5_format::{group, header, superblock, ChunkIndexCache};
+use oxih5_core::OxiH5Error;
+use oxih5_format::context::ParseContext;
+use oxih5_format::{group, header, superblock};
 
-use crate::open;
-use crate::reader::{find_symbol_table_addresses, is_vlen_dtype, read_dataset_from_object_header};
-use crate::{File, Group};
+use crate::file::ExternalData;
+use crate::reader::find_symbol_table_addresses;
+use crate::File;
 
 /// A group, identified by its object header and by how its members are indexed.
 ///
@@ -46,15 +40,22 @@ pub(crate) struct GroupRef {
 impl GroupRef {
     /// Classify the group whose object header lives at `header_addr`.
     ///
-    /// An object with a Symbol Table message (0x0011) is old-style; anything
-    /// else is treated as new-style, which yields an empty child list for
-    /// objects that are not groups at all (and hence a `NotFound` from
-    /// [`lookup_child`] rather than a misleading parse error).
+    /// # Errors
+    ///
+    /// [`OxiH5Error::NotFound`] when the object is not a group.
     pub(crate) fn at(file_data: &[u8], header_addr: u64) -> Result<Self, OxiH5Error> {
         let msgs = header::parse_messages(file_data, header_addr)?;
+        let symbol_table = find_symbol_table_addresses(&msgs);
+        // An old-style group is identified by its Symbol Table message, a
+        // new-style group by Link / Link Info messages.
+        if symbol_table.is_none() && !msgs.iter().any(|m| matches!(m.msg_type, 0x0002 | 0x0006)) {
+            return Err(OxiH5Error::NotFound(format!(
+                "the object at {header_addr:#x} is not a group"
+            )));
+        }
         Ok(GroupRef {
             header: header_addr,
-            symbol_table: find_symbol_table_addresses(&msgs),
+            symbol_table,
         })
     }
 
@@ -69,7 +70,10 @@ impl GroupRef {
     /// The root group of `file_data`.
     pub(crate) fn root(file_data: &[u8]) -> Result<Self, OxiH5Error> {
         let sb = superblock::parse(file_data)?;
-        GroupRef::at(file_data, sb.root_object_header_address)
+        sb.require_wide_addresses()?;
+        let header = sb.root_object_header_address;
+        let msgs = header::parse_messages(file_data, header)?;
+        Ok(GroupRef::new(header, find_symbol_table_addresses(&msgs)))
     }
 }
 
@@ -83,6 +87,8 @@ pub(crate) enum ChildLink {
     Soft(String),
     /// An external link: a path inside another file.
     External { file: String, path: String },
+    /// A link of an application's own type, which cannot be followed.
+    UserDefined(u8),
 }
 
 /// Look up `name` among the children of `group`.
@@ -100,12 +106,10 @@ pub(crate) fn lookup_child(
             group::SymTabLink::Soft(path) => Ok(ChildLink::Soft(path)),
         },
         None => {
-            for pl in &list_links(file_data, group.header)? {
-                if pl.name == name {
-                    return Ok(child_link_of(&pl.link));
-                }
-            }
-            Err(OxiH5Error::NotFound(name.to_string()))
+            let ctx = parse_context(file_data)?;
+            group::find_new_style_link(file_data, group.header, name, &ctx)?
+                .map(|pl| child_link_of(&pl.link))
+                .ok_or_else(|| OxiH5Error::NotFound(name.to_string()))
         }
     }
 }
@@ -126,28 +130,27 @@ pub(crate) fn list_children(
                 (name, child)
             })
             .collect()),
-        None => Ok(list_links(file_data, group.header)?
-            .into_iter()
-            .map(|pl| {
-                let child = child_link_of(&pl.link);
-                (pl.name, child)
-            })
-            .collect()),
+        None => {
+            Ok(
+                group::list_new_style_links(file_data, group.header, &parse_context(file_data)?)?
+                    .into_iter()
+                    .map(|pl| {
+                        let child = child_link_of(&pl.link);
+                        (pl.name, child)
+                    })
+                    .collect(),
+            )
+        }
     }
 }
 
-/// Read the Link messages of the new-style group at `header_addr`.
-fn list_links(
-    file_data: &[u8],
-    header_addr: u64,
-) -> Result<Vec<oxih5_format::link_msg::ParsedLink>, OxiH5Error> {
+fn parse_context(file_data: &[u8]) -> Result<ParseContext, OxiH5Error> {
     let sb = superblock::parse(file_data)?;
-    let ctx = oxih5_format::context::ParseContext::new(
+    Ok(ParseContext::new(
         sb.size_of_offsets,
         sb.size_of_lengths,
         sb.base_address,
-    );
-    group::list_new_style_links(file_data, header_addr, &ctx)
+    ))
 }
 
 fn child_link_of(link: &oxih5_core::Link) -> ChildLink {
@@ -158,15 +161,17 @@ fn child_link_of(link: &oxih5_core::Link) -> ChildLink {
             file: file.clone(),
             path: path.clone(),
         },
+        oxih5_core::Link::UserDefined { kind } => ChildLink::UserDefined(*kind),
     }
 }
 
-/// The resolved target of a link path.
-pub(crate) enum SoftTarget {
-    /// A hard object header address within the same file.
+/// Where a path leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// An object header address within the same file.
     Local(u64),
-    /// The path ultimately reaches an external link — the referenced object
-    /// lives in another file.
+    /// A path in another file: that of the external link and what was left of
+    /// the original path behind it.
     External { file: String, path: String },
 }
 
@@ -178,8 +183,8 @@ pub(crate) enum SoftTarget {
 /// resolution step.
 pub(crate) type VisitedLinks = std::collections::HashSet<(u64, String)>;
 
-/// Resolve `path` against `base`, following hard, soft and (terminal) external
-/// links through groups of either storage style.
+/// Resolve `path` against `base`, following hard and soft links through groups
+/// of either storage style, up to the first external link.
 ///
 /// A path beginning with `/` is resolved from the file root; any other path is
 /// resolved from `base`, which is how libhdf5 interprets a relative soft-link
@@ -189,7 +194,7 @@ pub(crate) fn resolve_path_target(
     base: GroupRef,
     path: &str,
     visited: &mut VisitedLinks,
-) -> Result<SoftTarget, OxiH5Error> {
+) -> Result<Target, OxiH5Error> {
     let start = if path.starts_with('/') {
         GroupRef::root(file_data)?
     } else {
@@ -202,180 +207,134 @@ pub(crate) fn resolve_path_target(
         )));
     }
 
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    // An empty path ("" or "/") names the group we started from.
-    if parts.is_empty() {
-        return Ok(SoftTarget::Local(start.header));
-    }
-
-    let mut current = start;
-    for (idx, segment) in parts.iter().enumerate() {
-        let is_last = idx == parts.len() - 1;
-        let child = lookup_child(file_data, current, segment).map_err(|e| match e {
-            OxiH5Error::NotFound(_) => OxiH5Error::NotFound(format!(
-                "link target '{path}': segment '{segment}' not found"
-            )),
+    // As in libhdf5, "." names the group it stands in.
+    let mut segments = path.split('/').filter(|s| !s.is_empty() && *s != ".");
+    let mut header = start.header;
+    let mut current = Some(start);
+    while let Some(segment) = segments.next() {
+        let group = match current.take() {
+            Some(group) => group,
+            None => GroupRef::at(file_data, header).map_err(|e| match e {
+                OxiH5Error::NotFound(_) => OxiH5Error::NotFound(format!(
+                    "'{path}': what should contain '{segment}' is not a group"
+                )),
+                other => other,
+            })?,
+        };
+        let child = lookup_child(file_data, group, segment).map_err(|e| match e {
+            OxiH5Error::NotFound(_) => {
+                OxiH5Error::NotFound(format!("'{path}': segment '{segment}' not found"))
+            }
             other => other,
         })?;
 
-        let next_header = match child {
-            ChildLink::Hard(address) => address,
-            ChildLink::Soft(nested) => {
-                // The nested value is resolved relative to `current`, the group
-                // that holds it — not relative to wherever this walk began.
-                let target = resolve_path_target(file_data, current, &nested, visited)?;
-                if is_last {
-                    return Ok(target);
-                }
-                match target {
-                    SoftTarget::Local(address) => address,
-                    SoftTarget::External { .. } => {
-                        return Err(OxiH5Error::NotImplemented(
-                            "soft link traverses an external link mid-path".into(),
-                        ))
-                    }
-                }
-            }
-            ChildLink::External { file, path: p } => {
-                if is_last {
-                    return Ok(SoftTarget::External { file, path: p });
-                }
-                return Err(OxiH5Error::NotImplemented(
-                    "soft link traverses an external link mid-path".into(),
-                ));
+        let target = match child {
+            ChildLink::Hard(address) => Target::Local(address),
+            // The nested value is resolved relative to the group that holds it,
+            // not relative to wherever this walk began.
+            ChildLink::Soft(nested) => resolve_path_target(file_data, group, &nested, visited)?,
+            ChildLink::External { file, path } => Target::External { file, path },
+            ChildLink::UserDefined(kind) => {
+                return Err(OxiH5Error::NotImplemented(format!(
+                    "'{path}': '{segment}' is a user-defined link of type {kind}"
+                )))
             }
         };
-
-        if is_last {
-            return Ok(SoftTarget::Local(next_header));
-        }
-        current = GroupRef::at(file_data, next_header)?;
-    }
-
-    Ok(SoftTarget::Local(current.header))
-}
-
-/// Resolve `path` against `base` to an object header address in this file.
-///
-/// Fails with `NotImplemented` when the path leads out of the file through an
-/// external link, because such a target has no address here.
-pub(crate) fn resolve_path_to_header(
-    file_data: &[u8],
-    base: GroupRef,
-    path: &str,
-    visited: &mut VisitedLinks,
-) -> Result<u64, OxiH5Error> {
-    match resolve_path_target(file_data, base, path, visited)? {
-        SoftTarget::Local(address) => Ok(address),
-        SoftTarget::External { file, path: p } => Err(OxiH5Error::NotImplemented(format!(
-            "soft link resolves to an external link to '{p}' in '{file}'; that target has no \
-             object-header address in this file"
-        ))),
-    }
-}
-
-/// Convenience wrapper: resolve a soft-link value held by `base`.
-pub(crate) fn resolve_soft_link_to_header(
-    file_data: &[u8],
-    base: GroupRef,
-    target_path: &str,
-) -> Result<u64, OxiH5Error> {
-    let mut visited = VisitedLinks::new();
-    resolve_path_to_header(file_data, base, target_path, &mut visited)
-}
-
-/// Resolve a dataset name within `group`, handling hard links, soft links
-/// (including soft → external chains) and external file links.
-///
-/// For hard links the dataset is read from the local file at the resolved
-/// object header address.  For external links the referenced file is opened
-/// and `File::dataset` is called with the target path stored in the link.
-pub(crate) fn resolve_dataset_in_group(
-    file_data: &[u8],
-    group: GroupRef,
-    name: &str,
-    source_dir: &std::path::Path,
-    cache: Option<&ChunkIndexCache>,
-) -> Result<Dataset, OxiH5Error> {
-    match lookup_child(file_data, group, name)? {
-        ChildLink::Hard(address) => {
-            read_dataset_from_object_header(file_data, address, name, source_dir, cache)
-        }
-        ChildLink::Soft(path) => {
-            // Follow the soft link to its target, then read the dataset.  The
-            // target may be local, or (soft → external) in another file.
-            let mut visited = VisitedLinks::new();
-            match resolve_path_target(file_data, group, &path, &mut visited)? {
-                SoftTarget::Local(address) => {
-                    read_dataset_from_object_header(file_data, address, name, source_dir, cache)
+        match target {
+            Target::Local(address) => header = address,
+            Target::External { file, mut path } => {
+                for rest in segments {
+                    path.push('/');
+                    path.push_str(rest);
                 }
-                SoftTarget::External {
-                    file: ext_file,
-                    path: ext_path,
-                } => resolve_external_link(&ext_file, &ext_path, source_dir),
+                return Ok(Target::External { file, path });
             }
         }
-        ChildLink::External {
-            file: ext_file,
-            path: ext_path,
-        } => resolve_external_link(&ext_file, &ext_path, source_dir),
     }
+    Ok(Target::Local(header))
 }
 
-/// Open an external HDF5 file and navigate to the dataset at `ext_path`.
-///
-/// `ext_file` is the filename from the external link (may be relative or
-/// absolute).  `source_dir` is the directory of the file that contains the
-/// link, used to resolve relative `ext_file` paths.
-pub(crate) fn resolve_external_link(
-    ext_file: &str,
-    ext_path: &str,
-    source_dir: &std::path::Path,
-) -> Result<Dataset, OxiH5Error> {
-    let resolved = resolve_external_path(ext_file, source_dir);
+/// The most external links that one path can go through, as in libhdf5.
+const MAX_EXTERNAL_LINKS: usize = 16;
 
-    let ext = open(&resolved).map_err(|e| {
-        OxiH5Error::NotFound(format!(
-            "external link target file '{}': {e}",
-            resolved.display()
-        ))
-    })?;
+impl File {
+    /// Follow `path` from `base` to an object header, into other files where
+    /// external links lead there. The result names the file that has the object.
+    pub(crate) fn locate(&self, base: GroupRef, path: &str) -> Result<(File, u64), OxiH5Error> {
+        let mut target = resolve_path_target(&self.data, base, path, &mut VisitedLinks::new())?;
+        let mut file = self.clone();
+        for _ in 0..=MAX_EXTERNAL_LINKS {
+            let (name, path) = match target {
+                Target::Local(header) => return Ok((file, header)),
+                Target::External { file, path } => (file, path),
+            };
+            let resolved = resolve_external_path(&name, &file.source_dir);
+            let not_found = |what: String, e: OxiH5Error| match e {
+                OxiH5Error::NotFound(_) | OxiH5Error::Io(_) => {
+                    OxiH5Error::NotFound(format!("{what}: {e}"))
+                }
+                other => other,
+            };
+            let next = file.open_beside(&resolved).map_err(|e| {
+                not_found(
+                    format!("external link target file '{}'", resolved.display()),
+                    e,
+                )
+            })?;
+            target = GroupRef::root(&next.data)
+                .and_then(|root| {
+                    resolve_path_target(&next.data, root, &path, &mut VisitedLinks::new())
+                })
+                .map_err(|e| {
+                    not_found(format!("external link {}::{path}", resolved.display()), e)
+                })?;
+            file = next;
+        }
+        Err(OxiH5Error::Format(format!(
+            "'{path}' leads through more than {MAX_EXTERNAL_LINKS} external links"
+        )))
+    }
 
-    // Navigate to the target path within the external file.
-    let target = ext_path.trim_start_matches('/');
-    ext.dataset(target).map_err(|e| {
-        OxiH5Error::NotFound(format!(
-            "external link {}::{ext_path}: {e}",
-            resolved.display()
-        ))
-    })
-}
+    /// Follow `path` from `base` to an object header in this file.
+    ///
+    /// # Errors
+    ///
+    /// [`OxiH5Error::NotImplemented`] when the path leaves the file, because
+    /// what is there has no address in this one.
+    pub(crate) fn locate_here(&self, base: GroupRef, path: &str) -> Result<u64, OxiH5Error> {
+        match resolve_path_target(&self.data, base, path, &mut VisitedLinks::new())? {
+            Target::Local(header) => Ok(header),
+            Target::External { file, path: inner } => {
+                let resolved = resolve_external_path(&file, &self.source_dir);
+                Err(OxiH5Error::NotImplemented(format!(
+                    "'{path}' is an external link to '{inner}' in '{}'; that target has no \
+                     object-header address in this file",
+                    resolved.display()
+                )))
+            }
+        }
+    }
 
-/// Open an external HDF5 file and navigate to the group at `ext_path`.
-///
-/// Returns the group handle from the external file.
-pub(crate) fn resolve_external_link_group(
-    ext_file: &str,
-    ext_path: &str,
-    source_dir: &std::path::Path,
-) -> Result<Group, OxiH5Error> {
-    let resolved = resolve_external_path(ext_file, source_dir);
-
-    let ext = open(&resolved).map_err(|e| {
-        OxiH5Error::NotFound(format!(
-            "external link target file '{}': {e}",
-            resolved.display()
-        ))
-    })?;
-
-    let target = ext_path.trim_start_matches('/');
-    ext.group(if target.is_empty() { "/" } else { target })
-        .map_err(|e| {
-            OxiH5Error::NotFound(format!(
-                "external link {}::{ext_path}: {e}",
-                resolved.display()
-            ))
-        })
+    /// Open another file that belongs to this one, in the same way and with the
+    /// same limit.
+    pub(crate) fn open_beside(&self, path: &std::path::Path) -> Result<File, OxiH5Error> {
+        let file = if self.data.is_mapped() {
+            crate::open_mmap(path)?
+        } else {
+            crate::open(path)?
+        };
+        let origin = path.canonicalize().ok().map(std::sync::Arc::new);
+        let external_data = match self.external_data {
+            ExternalData::Anywhere => ExternalData::Anywhere,
+            _ => file.external_data,
+        };
+        let file = File {
+            origin,
+            external_data,
+            ..file
+        };
+        Ok(file.with_max_read_bytes(self.chunk_cache.max_read_bytes()))
+    }
 }
 
 /// Resolve an external-link filename to an absolute `PathBuf`.
@@ -383,115 +342,5 @@ pub(crate) fn resolve_external_path(
     ext_file: &str,
     source_dir: &std::path::Path,
 ) -> std::path::PathBuf {
-    if std::path::Path::new(ext_file).is_absolute() {
-        std::path::PathBuf::from(ext_file)
-    } else {
-        source_dir.join(ext_file)
-    }
-}
-
-/// Resolve a Virtual Dataset (layout class 3) into a contiguous data buffer.
-///
-/// The VDS mapping block (in the global heap) describes, per source dataset,
-/// which region of the source maps onto which region of the virtual dataspace.
-/// For each entry we open the source dataset (in this same file when the source
-/// filename is `"."` or empty, otherwise relative to `source_dir`), read the
-/// selected source region and scatter it into the virtual output buffer.
-///
-/// Elements of the virtual dataset not covered by any mapping keep their fill
-/// value, which is zero here (non-zero fill values are not yet applied).
-/// Variable-length virtual datasets are not supported (the global-heap
-/// references would point into the source files' heaps, not this file's).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_virtual_dataset(
-    file_data: &[u8],
-    heap_address: u64,
-    heap_index: u32,
-    dsp: &oxih5_format::message::DataspaceInfo,
-    dtype: &Dtype,
-    source_dir: &std::path::Path,
-    _cache: Option<&ChunkIndexCache>,
-) -> Result<Vec<u8>, OxiH5Error> {
-    if is_vlen_dtype(dtype) {
-        return Err(OxiH5Error::NotImplemented(
-            "virtual dataset with variable-length elements is not supported".into(),
-        ));
-    }
-    let elem_size = dtype.size().ok_or_else(|| {
-        OxiH5Error::NotImplemented("virtual dataset: element size not supported".into())
-    })?;
-
-    let sb = superblock::parse(file_data)?;
-    let mapping = oxih5_format::vds::parse_vds_mapping(
-        file_data,
-        heap_address,
-        heap_index,
-        sb.size_of_lengths as usize,
-    )?;
-
-    let virt_dims: Vec<u64> = dsp.dims.clone();
-    let virt_nelems: u64 = virt_dims.iter().product();
-    let virt_nelems = usize::try_from(virt_nelems)
-        .map_err(|_| OxiH5Error::Format("virtual dataset: size overflow".into()))?;
-    let total_bytes = virt_nelems
-        .checked_mul(elem_size)
-        .ok_or_else(|| OxiH5Error::Format("virtual dataset: size overflow".into()))?;
-    let mut out = vec![0u8; total_bytes];
-
-    for entry in &mapping.entries {
-        // Open the source dataset (same file or an external file).
-        let source = if entry.source_file == "." || entry.source_file.is_empty() {
-            let f = File::open_from_bytes(file_data)?;
-            f.dataset(&entry.source_dataset)?
-        } else {
-            let resolved = resolve_external_path(&entry.source_file, source_dir);
-            let f = open(&resolved)?;
-            f.dataset(&entry.source_dataset)?
-        };
-
-        if source.dtype.size() != Some(elem_size) {
-            return Err(OxiH5Error::Format(format!(
-                "virtual dataset: source '{}' element size mismatch",
-                entry.source_dataset
-            )));
-        }
-
-        let src_dims: Vec<u64> = source.shape.iter().map(|&s| s as u64).collect();
-        let src_offsets =
-            oxih5_format::vds::selection_element_offsets(&entry.source_selection, &src_dims)?;
-        let virt_offsets =
-            oxih5_format::vds::selection_element_offsets(&entry.virtual_selection, &virt_dims)?;
-
-        if src_offsets.len() != virt_offsets.len() {
-            return Err(OxiH5Error::Format(format!(
-                "virtual dataset: source/virtual selection element count mismatch ({} vs {}) for '{}'",
-                src_offsets.len(),
-                virt_offsets.len(),
-                entry.source_dataset
-            )));
-        }
-
-        for (&src_i, &virt_i) in src_offsets.iter().zip(virt_offsets.iter()) {
-            let src_byte = src_i
-                .checked_mul(elem_size)
-                .ok_or_else(|| OxiH5Error::Format("virtual dataset: offset overflow".into()))?;
-            let virt_byte = virt_i
-                .checked_mul(elem_size)
-                .ok_or_else(|| OxiH5Error::Format("virtual dataset: offset overflow".into()))?;
-            let src_slice = source
-                .data
-                .get(src_byte..src_byte + elem_size)
-                .ok_or_else(|| {
-                    OxiH5Error::Format("virtual dataset: source read out of bounds".into())
-                })?;
-            let dst_slice = out
-                .get_mut(virt_byte..virt_byte + elem_size)
-                .ok_or_else(|| {
-                    OxiH5Error::Format("virtual dataset: virtual write out of bounds".into())
-                })?;
-            dst_slice.copy_from_slice(src_slice);
-        }
-    }
-
-    Ok(out)
+    source_dir.join(ext_file)
 }

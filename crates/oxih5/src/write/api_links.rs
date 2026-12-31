@@ -48,6 +48,36 @@ fn check_link_target(what: &str, value: &str) -> Result<(), OxiH5Error> {
     Ok(())
 }
 
+/// Refuse a value that the 16-bit length field of a Link message cannot count.
+///
+/// # Errors
+///
+/// Returns `OxiH5Error::Format` for more than 65535 bytes.
+fn check_link_value(what: &str, len: usize) -> Result<(), OxiH5Error> {
+    if len > usize::from(u16::MAX) {
+        return Err(OxiH5Error::Format(format!(
+            "{what} takes {len} bytes, over the 65535 that a link message can hold"
+        )));
+    }
+    Ok(())
+}
+
+/// Move `group` to link messages, unless one of its links does not fit into one.
+///
+/// # Errors
+///
+/// Returns `OxiH5Error::Format` for a soft link target over 65535 bytes, which
+/// only a symbol table can hold.
+fn use_link_messages(group: &mut GroupNode) -> Result<(), OxiH5Error> {
+    for link in &group.links {
+        if let LinkKind::Soft { path } = &link.kind {
+            check_link_value("a soft link target", path.len())?;
+        }
+    }
+    group.require_link_messages();
+    Ok(())
+}
+
 impl FileWriter {
     /// Create a **soft link** at `path` pointing at `target`.
     ///
@@ -73,10 +103,14 @@ impl FileWriter {
     ///
     /// Returns `OxiH5Error::Format` if `path` is malformed or empty, if its
     /// final name is already used by a dataset, group or link in that group, or
-    /// if `target` is empty or contains a NUL byte.
+    /// if `target` is empty or contains a NUL byte, or exceeds 65535 bytes in a
+    /// group stored as link messages.
     pub fn create_soft_link(&mut self, path: &str, target: &str) -> Result<&mut Self, OxiH5Error> {
         check_link_target("a soft link target", target)?;
         let (parent, name) = link_insertion_point(&mut self.root, path)?;
+        if parent.is_link_style() {
+            check_link_value("a soft link target", target.len())?;
+        }
         parent.push_link(LinkDesc {
             name: name.to_string(),
             kind: LinkKind::Soft {
@@ -108,7 +142,9 @@ impl FileWriter {
     /// # Errors
     ///
     /// Returns `OxiH5Error::Format` if `path` is malformed or empty, if its
-    /// final name is taken, or if `file` or `target` is empty or holds a NUL.
+    /// final name is taken, if `file` or `target` is empty or holds a NUL, or if
+    /// they exceed 65532 bytes together. A soft link of the group with a target
+    /// over 65535 bytes, which only a symbol table can hold, is an error too.
     pub fn create_external_link(
         &mut self,
         path: &str,
@@ -117,7 +153,14 @@ impl FileWriter {
     ) -> Result<&mut Self, OxiH5Error> {
         check_link_target("an external link file name", file)?;
         check_link_target("an external link target", target)?;
+        // A flags byte and two terminated strings.
+        check_link_value(
+            "an external link's file name and target",
+            file.len() + target.len() + 3,
+        )?;
         let (parent, name) = link_insertion_point(&mut self.root, path)?;
+        // A symbol table has no encoding for this link, so the group moves.
+        use_link_messages(parent)?;
         parent.push_link(LinkDesc {
             name: name.to_string(),
             kind: LinkKind::External {
@@ -126,8 +169,6 @@ impl FileWriter {
             },
             creation_order: 0,
         });
-        // A symbol table has no encoding for this link, so the group moves.
-        parent.require_link_messages();
         Ok(self)
     }
 
@@ -182,18 +223,45 @@ impl FileWriter {
     ///
     /// `"/"` and `""` name the root group.
     ///
-    /// Creation order is recorded but not separately *indexed*: this writer
-    /// emits no type-6 version-2 B-tree, which is what libhdf5 does for
-    /// `track_order` without `H5P_CRT_ORDER_INDEXED` as well.
+    /// Creation order is recorded but not indexed, so a reader sorts the links
+    /// of a large group itself; see [`Self::set_creation_order_indexed`].
     ///
     /// # Errors
     ///
     /// Returns `OxiH5Error::Format` if `path` is malformed and
-    /// `OxiH5Error::NotFound` if it names no group.
+    /// `OxiH5Error::NotFound` if it names no group; also `OxiH5Error::Format` if
+    /// the group has a soft link whose target exceeds 65535 bytes, which only a
+    /// symbol table can hold.
     pub fn set_track_order(&mut self, path: &str) -> Result<&mut Self, OxiH5Error> {
         let group = group_at(&mut self.root, path)?;
+        use_link_messages(group)?;
         group.track_order = true;
-        group.require_link_messages();
+        Ok(self)
+    }
+
+    /// Track the creation order of the links of the group at `path` and
+    /// **index** them by it.
+    ///
+    /// This is what h5py's `track_order=True` asks libhdf5 for
+    /// (`H5P_CRT_ORDER_TRACKED | H5P_CRT_ORDER_INDEXED`). It includes
+    /// [`Self::set_track_order`]; the index itself is written once the group has
+    /// more than eight links, as smaller groups keep them in the object header.
+    ///
+    /// ```no_run
+    /// use oxih5::FileWriter;
+    /// let path = std::env::temp_dir().join("ordered.h5");
+    /// let mut w = FileWriter::new();
+    /// w.create_group("/runs").unwrap();
+    /// w.set_creation_order_indexed("/runs").unwrap();
+    /// w.build(&path).unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_track_order`].
+    pub fn set_creation_order_indexed(&mut self, path: &str) -> Result<&mut Self, OxiH5Error> {
+        self.set_track_order(path)?;
+        group_at(&mut self.root, path)?.index_order = true;
         Ok(self)
     }
 
@@ -207,7 +275,7 @@ impl FileWriter {
     ///
     /// As [`Self::set_track_order`].
     pub fn set_link_storage(&mut self, path: &str) -> Result<&mut Self, OxiH5Error> {
-        group_at(&mut self.root, path)?.require_link_messages();
+        use_link_messages(group_at(&mut self.root, path)?)?;
         Ok(self)
     }
 }

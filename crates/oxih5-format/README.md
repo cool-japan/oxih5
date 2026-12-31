@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/oxih5-format.svg)](https://crates.io/crates/oxih5-format)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**306 tests passing** (`cargo nextest run -p oxih5-format --all-features`; 300 with default features) · 2 doc tests · zero clippy / rustdoc warnings
+**336 tests passing** (`cargo nextest run -p oxih5-format --all-features`; 331 with default features) · 2 doc tests · zero clippy / rustdoc warnings
 
 `oxih5-format` is the binary-parsing layer of **OxiH5**, the COOLJAPAN Pure-Rust HDF5 reader/writer. It turns raw HDF5 file bytes — exactly as produced by h5py / libhdf5 — into the typed data model from [`oxih5-core`]. Every standard structure of the HDF5 file format is decoded here: the superblock (versions 0, 1, 2, and 3, including the v2/v3 superblock extension), object headers (v1 and v2), all standard header messages, local/global/fractal heaps, B-tree v1 and v2 nodes, the extensible- and fixed-array chunk indices, the filter pipeline, full chunked-dataset assembly, and Virtual Dataset (VDS) mapping-block parsing.
 
@@ -13,10 +13,10 @@ This crate sits between [`oxih5-core`] (the data model) and the [`oxih5`] facade
 
 ```toml
 [dependencies]
-oxih5-format = "0.2.4"
+oxih5-format = "0.3.0"
 
 # Optional: rayon-parallel chunk assembly
-oxih5-format = { version = "0.2.4", features = ["parallel"] }
+oxih5-format = { version = "0.3.0", features = ["parallel"] }
 ```
 
 ## Quick Start
@@ -54,7 +54,7 @@ The crate re-exports a handful of frequently-used items at the crate root: [`Chu
 | `fn parse(data) -> Superblock` | Parse v0 / v1 / v2 / v3 superblocks from the file start. v1 is the "transitional" layout: identical to v0 except 4 extra bytes (Indexed Storage Internal Node K + Reserved) are inserted after the File Consistency Flags, shifting the Base Address and Root Group Symbol Table Entry by +4 |
 | `struct SuperblockExtension` | `btree_k`, `shared_message_table_address`, `file_space_info_present`, `file_space_strategy`, `driver_info_present` — the subset of a v2/v3 superblock extension's messages that oxih5-format currently interprets |
 | `struct BtreeKValues` | `indexed_storage_internal_k`, `group_internal_k`, `group_leaf_k` — decoded "B-tree 'K' Values" message (0x0013) |
-| `fn read_superblock_extension(data) -> Option<SuperblockExtension>` | Parse the superblock, then — if a v2/v3 extension is present — decode its B-tree 'K' Values (0x0013), Shared Message Table (0x000F), File Space Info (0x0018), and Driver Info (0x0014) messages. Returns `None` for v0/v1 files and for v2/v3 files whose extension address is the "undefined address" sentinel |
+| `fn read_superblock_extension(data) -> Option<SuperblockExtension>` | Parse the superblock, then — if a v2/v3 extension is present — decode its B-tree 'K' Values (0x0013), Shared Message Table (0x000F), File Space Info (0x0017), and Driver Info (0x0014) messages. Returns `None` for v0/v1 files and for v2/v3 files whose extension address is the "undefined address" sentinel |
 | `fn read_u16_le` / `read_u32_le` / `read_u64_le` | Bounds-checked little-endian integer readers |
 
 ### `header` — object headers
@@ -129,7 +129,7 @@ The write-side counterpart to `global_heap` above — used when building HDF5 fi
 | `btree_v2::parse_name_index` | Resolve a B-tree v2 name index |
 | `btree_v1_chunk::parse` | B-tree v1 chunk index (`libver='earliest'`) |
 | `ea_index::parse_extensible_array` | Extensible-array chunk index (one unlimited dimension); takes an `EaGeometry` because the elements carry no chunk coordinates |
-| `fa_index::parse_fixed_array` / `parse_fixed_array_v4` | Fixed-array chunk index (no unlimited dimensions) |
+| `fa_index::parse_fixed_array` | Fixed-array chunk index (no unlimited dimensions), paged data blocks included |
 | `snod::SymTabEntry` | `name_offset: u64`, `object_header_address: u64`, `cache: SymTabCache` (decoded scratch-pad: `None`, `Group { btree_address, heap_address }`, `SoftLink { link_value_offset }`, or `Unknown(u32)`) |
 | `snod::parse(file_data, addr) -> Vec<SymTabEntry>` | Decode a symbol-table node |
 
@@ -137,7 +137,7 @@ The write-side counterpart to `global_heap` above — used when building HDF5 fi
 
 | Item | Description |
 |------|-------------|
-| `struct ChunkIndexCache` (re-exported at root) | Thread-safe `(index_addr, ndims) → records` cache; `new()`, `get_or_insert(...)` |
+| `struct ChunkIndexCache` (re-exported at root) | Thread-safe `(index_addr, ndims) → records` cache; `new()`, `get_or_insert(...)`, `with_max_read_bytes(...)` |
 | `enum ChunkIndex` | `BTreeV1`, `BTreeV2`, `FixedArray`, `ExtensibleArray`, `SingleChunk`, `Implicit` |
 | `fn resolve_chunk_index(file_data, index, addr, ndims) -> Vec<ChunkRecord>` | Resolve a `BTreeV1` or `FixedArray` index into chunk records. `ExtensibleArray`, `BTreeV2`, `SingleChunk`, and `Implicit` need additional chunk-geometry context and return `Err` here |
 | `fn assemble_chunks(...)` | Scatter chunk records into a contiguous row-major buffer |
@@ -165,12 +165,12 @@ The write-side counterpart to `global_heap` above — used when building HDF5 fi
 |------|-------------|
 | `struct VdsMapping` | `entries: Vec<VdsEntry>` — every mapping entry decoded from a VDS global-heap block |
 | `struct VdsEntry` | `source_file`, `source_dataset`, `source_selection`, `virtual_selection` — one source-region → virtual-region mapping |
-| `enum VdsSelection` | `None`, `All`, `Hyperslab(Hyperslab)` — a decoded dataspace selection |
+| `enum VdsSelection` | A decoded dataspace selection; see its documentation for the variants |
 | `fn parse_vds_mapping(file_data, heap_address, heap_index, size_of_lengths) -> VdsMapping` | Parse the mapping block stored as global-heap object `heap_index` inside the collection at `heap_address` |
 | `fn parse_vds_block(block, size_of_lengths) -> VdsMapping` | Parse a raw mapping block (version 0, and version 1 with source-filename deduplication) |
-| `fn selection_element_offsets(sel, shape) -> Vec<usize>` | Enumerate the row-major element indices a `VdsSelection` covers within a dataspace of the given `shape` |
+| `fn selection_runs(...)` | Enumerate the runs of row-major element indices that a `VdsSelection` covers |
 
-Hyperslab selections are decoded for both the classic version-1 encoding (an explicit `start`/`end` block list, folded into a regular hyperslab when the blocks form a strided grid) and the version-3 encoding (`start`/`stride`/`count`/`block` per dimension — what HDF5 ≥ 1.10 writes for VDS). Point selections and irregular multi-block/multi-dimension unions return a typed `NotImplemented` error.
+Every version of the selection encodings is decoded: regular and irregular hyperslabs, with unlimited counts, and points.
 
 ### `filters` — filter pipeline (inverse / read direction)
 
@@ -182,8 +182,9 @@ Hyperslab selections are decoded for both the classic version-1 encoding (an exp
 | `fn inflate_deflate(data) -> Vec<u8>` | zlib inflate via `oxiarc-deflate` (Pure Rust) |
 | `fn unshuffle(data, elem_size) -> Vec<u8>` | Inverse byte-shuffle |
 | `fn verify_fletcher32(data) -> Vec<u8>` | Verify and strip the Fletcher-32 checksum |
-| `fn unpack_nbit(...)` | Inverse N-bit packing |
-| `fn decode_scaleoffset_int(...)` | Inverse integer scale+offset |
+| `mod nbit` | N-bit packing in both directions; integer, float, array and compound |
+| `mod scaleoffset` | Scale+offset in both directions; integer and float D-scale, with fill values |
+| `mod filter_encode` | `encode_chunk(data, pipeline)`: apply every filter of a pipeline |
 
 ### `values` — typed value decoding
 
@@ -195,7 +196,7 @@ Hyperslab selections are decoded for both the classic version-1 encoding (an exp
 | `fn decode_vlen_strings(file_data, data, n_elems) -> Vec<String>` | Decode N contiguous vlen-string references via the global heap |
 | `fn decode_vlen_sequences(file_data, data, n_elems, base_dtype) -> Vec<Value>` | Decode N contiguous vlen-of-`base_dtype` sequence references |
 | `fn decode_object_refs(data, n_elems) -> Vec<u64>` | Decode N contiguous 8-byte object references |
-| `fn decode_compound_element` / `decode_compound` / `decode_dataset_compound` | Decode one, or N strided, compound-type element(s) field-by-field |
+| `fn decode_compound_element` / `decode_compound` / `decode_dataset_compound` | Decode one, or N strided, compound-type element(s) field-by-field; pass the `size` of `Dtype::Compound` as the stride |
 | `fn decode_one_value(file_data, bytes, dtype, heap_cache, depth) -> Value` | Dispatch-decode a single value of any `Dtype`, recursing into compound / array / vlen members |
 
 ### `link_msg` — link messages
@@ -233,4 +234,4 @@ All functions return `Result<_, oxih5_core::OxiH5Error>`. See the [`oxih5-core`]
 
 ## License
 
-Apache-2.0 — COOLJAPAN OU (Team Kitasan)
+Apache-2.0 — COOLJAPAN OU (Team KitaSan)

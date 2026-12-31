@@ -82,7 +82,7 @@ fn fuzz_context_parsers(data: &[u8]) {
 fn fuzz_extra_parsers(data: &[u8], addr: u64, state: &mut u64) {
     // btree_v2::parse_name_index — takes (file_data, header_address, heap_id_len)
     for heap_id_len in [0u8, 1, 7, 8, 16] {
-        let _ = btree_v2::parse_name_index(data, addr, heap_id_len);
+        let _ = btree_v2::parse_name_index(data, addr, heap_id_len, None);
     }
 
     // btree_v1_chunk::parse — takes (file_data, btree_address, ndims)
@@ -112,10 +112,15 @@ fn fuzz_extra_parsers(data: &[u8], addr: u64, state: &mut u64) {
         }
     }
 
-    // fa_index::parse_fixed_array — takes (file_data, header_address, ndims)
+    // fa_index::parse_fixed_array — takes (file_data, header_address, geometry)
     for ndims in [0usize, 1, 2] {
-        let _ = fa_index::parse_fixed_array(data, addr, ndims);
-        let _ = fa_index::parse_fixed_array_v4(data, addr, ndims, &[], 0);
+        let geom = oxih5_format::ea_index::EaGeometry {
+            chunk_dims: &[4, 4][..ndims],
+            dataset_dims: &[16, 16][..ndims],
+            max_dims: None,
+            chunk_bytes: 64,
+        };
+        let _ = fa_index::parse_fixed_array(data, addr, &geom);
     }
 
     // fractal_heap::FractalHeap::parse — takes (&[u8], header_address, size_of_offsets)

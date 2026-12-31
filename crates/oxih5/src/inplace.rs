@@ -33,6 +33,7 @@
 use oxih5_core::{ByteOrder, Dtype, OxiH5Error};
 use oxih5_format::header;
 use oxih5_format::message::{self, LayoutInfo};
+use oxih5_format::numbers::StoredNumbers;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -98,12 +99,18 @@ fn resolve_target(path: &Path, dataset_path: &str) -> Result<Target, OxiH5Error>
         return Err(OxiH5Error::TypeMismatch);
     }
 
+    let mut dataspace = None;
     let mut datatype = None;
     let mut layout = None;
     let mut pipeline = None;
+    let mut reduced = false;
     for msg in &messages {
         match msg.msg_type {
-            0x0003 => datatype = Some(message::parse_datatype(&msg.data)?),
+            0x0001 => dataspace = Some(message::parse_dataspace(&msg.data)?),
+            0x0003 => {
+                datatype = Some(message::parse_datatype(&msg.data)?);
+                reduced = StoredNumbers::find(&msg.data)?.is_some();
+            }
             0x0008 => layout = Some(message::parse_layout(&msg.data)?),
             0x000B => pipeline = Some(message::parse_filter_pipeline(&msg.data)?),
             _ => {}
@@ -129,22 +136,39 @@ fn resolve_target(path: &Path, dataset_path: &str) -> Result<Target, OxiH5Error>
 
     // Variable-length data stores 16-byte global-heap references in the data
     // area; overwriting those with values would orphan the heap objects.
-    if crate::reader::is_vlen_dtype(&dtype) {
+    if dtype.contains_vlen() {
         return Err(OxiH5Error::NotImplemented(format!(
             "dataset '{dataset_path}' has variable-length datatype {dtype}; its data area holds \
              global-heap references rather than the values themselves"
         )));
     }
 
-    let layout = layout.ok_or_else(|| {
+    // Reading gives ordinary numbers, whose bytes are not those of the file.
+    if reduced {
+        return Err(OxiH5Error::NotImplemented(format!(
+            "dataset '{dataset_path}' has numbers that are stored in an unusual form; \
+             FileEditor::write_dataset_slice converts ordinary numbers to it"
+        )));
+    }
+
+    let mut layout = layout.ok_or_else(|| {
         OxiH5Error::Format(format!("no layout message in dataset '{dataset_path}'"))
     })?;
+    if let Some((space, size)) = dataspace.zip(dtype.stored_size()) {
+        layout.complete(&space.dims, size)?;
+    }
 
     let (address, size) = match layout {
         LayoutInfo::Contiguous {
             data_address,
             data_size,
-        } => (data_address, data_size),
+        } if data_address != u64::MAX => (data_address, data_size),
+        LayoutInfo::Contiguous { .. } => {
+            return Err(OxiH5Error::NotImplemented(format!(
+                "dataset '{dataset_path}' has no data in this file: they are in external files or \
+                 were never written"
+            )))
+        }
         LayoutInfo::Compact { .. } => return Err(unsupported_layout(dataset_path, "compact", 0)),
         LayoutInfo::Chunked { .. } => return Err(unsupported_layout(dataset_path, "chunked", 2)),
         LayoutInfo::VirtualDataset { .. } => {
@@ -168,7 +192,10 @@ fn resolve_target(path: &Path, dataset_path: &str) -> Result<Target, OxiH5Error>
     }
 
     Ok(Target {
-        extent: DataExtent { address, size },
+        extent: DataExtent {
+            address: address + file.data.user_block_size(),
+            size,
+        },
         dtype,
     })
 }
@@ -217,7 +244,8 @@ fn write_at(path: &Path, extent: DataExtent, data: &[u8]) -> Result<(), OxiH5Err
 /// Returns [`OxiH5Error::NotFound`] if `dataset_path` does not exist;
 /// [`OxiH5Error::TypeMismatch`] if it names a group rather than a dataset;
 /// [`OxiH5Error::NotImplemented`] if the dataset is chunked, compact or virtual,
-/// carries a filter pipeline, or has a variable-length datatype;
+/// carries a filter pipeline, or has a variable-length datatype or integers of
+/// reduced precision, or floats of an unusual layout;
 /// [`OxiH5Error::Format`] if the file is malformed or the recorded data extent
 /// does not lie inside it; and [`OxiH5Error::Io`] if the file cannot be opened.
 pub fn dataset_data_extent<P: AsRef<Path>>(
@@ -256,7 +284,9 @@ pub fn dataset_data_extent<P: AsRef<Path>>(
 /// virtual (none of which is a flat run of bytes), if it carries a filter
 /// pipeline (message 0x000B — compressed data cannot be overwritten with raw
 /// bytes at a fixed size), if its datatype is variable-length (the data area
-/// holds global-heap references, not values), or if `dataset_path` reaches the
+/// holds global-heap references, not values) or has integers of reduced
+/// precision or floats of an unusual layout (which reading turns into ordinary
+/// ones), or if `dataset_path` reaches the
 /// dataset through an **external link** (the target lives in another file and so
 /// has no address in this one — reopen that file and overwrite it directly);
 /// [`OxiH5Error::Format`] if `data.len()` differs from the dataset's allocated
@@ -328,7 +358,7 @@ macro_rules! typed_in_place {
             "dataset's element type is not `", $desc, "`.  Otherwise the same errors as\n",
             "[`write_dataset_in_place`]: [`OxiH5Error::NotFound`] if the path does not exist;\n",
             "[`OxiH5Error::NotImplemented`] for a chunked, compact or virtual layout, a filter\n",
-            "pipeline, or a variable-length datatype; [`OxiH5Error::Format`] if `values` does\n",
+            "pipeline, a variable-length datatype or numbers that are stored in an unusual form; [`OxiH5Error::Format`] if `values` does\n",
             "not fill the dataset exactly; [`OxiH5Error::Io`] on I/O failure.\n",
             "\n",
             "On any error the file is left completely unmodified.",

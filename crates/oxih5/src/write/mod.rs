@@ -1,7 +1,9 @@
 //! HDF5 file writer — attribute, nested-group, link, and dataset support.
 //!
 //! Produces minimal, valid HDF5 files using superblock v0 and version-1 object
-//! headers, with contiguous, chunked **and** compact data layouts.
+//! headers, with contiguous, chunked **and** compact data layouts. An object
+//! whose attributes need more than a version-1 header offers — dense storage or
+//! a creation order — gets a version-2 header (see [`attr_storage`]).
 //!
 //! The file is a tree of [`tree::GroupNode`]s rooted at a nameless group, and
 //! the root is planned and emitted by exactly the same code as every other
@@ -22,7 +24,8 @@
 //!   links and soft links, and nothing else.
 //! * **New-style** ([`link`]): a Link Info message and one Link message per
 //!   member, or — past libhdf5's `max_compact` of 8 — a [`fractal_heap`] of
-//!   link messages indexed by a type-5 [`btree_v2`] name index. This is the
+//!   link messages with a [`btree_v2`] index by name and, on request, one by
+//!   creation order (see [`dense`]). This is the
 //!   only encoding that can hold an **external link** or record **creation
 //!   order**, so [`FileWriter::create_external_link`] and
 //!   [`FileWriter::set_track_order`] select it, exactly as libhdf5 does.
@@ -33,48 +36,61 @@
 //! converts it to chunked storage and attaches a filter pipeline message; see
 //! [`chunked`] for the index that addresses the compressed chunks and
 //! [`payload`] for why the compression happens during the layout pass.
+//! [`FileWriter::create_virtual_dataset`] makes one that shows the data of others.
 //!
 //! Element types come in two shapes. [`elem::ElemType`] is the closed, `Copy`
 //! set whose datatype message has a fixed length — every numeric family in
 //! either byte order, a fixed-length string, a vlen string, a boolean — and
 //! [`dtype::EncodedDtype`] is everything whose message length depends on the
 //! caller's description: compound records, variable-length sequences, arrays,
-//! opaque blobs and bitfields, each encoded once when the dataset is declared.
+//! enumerations, references, opaque blobs and bitfields, nested in any way, each
+//! encoded once when the dataset is declared. [`values`] turns values of these
+//! types into element bytes, and [`refs`] fills in the file addresses that
+//! references and variable-length values are stored as.
 //! [`tree::DatasetDesc::elem_size`] is the single definition of a dataset's
 //! stride across both.
 //!
 //! Constraints:
-//! - Filters: shuffle, DEFLATE and fletcher32, in libhdf5's canonical order;
-//!   scaleoffset, nbit and szip have no write path
-//! - Attribute types: fixed-length string, f64, i64, i32, their `f64`/`i64`/
-//!   string vector forms, any numeric type in either byte order via
-//!   [`FileWriter::write_numeric_attr`], and object-reference lists
-//! - A dense group's links must fit one fractal-heap direct block, and its name
-//!   index is a single B-tree leaf; both refuse rather than grow
-//! - A structured datatype's members are inline scalars, not nested compound,
-//!   array or variable-length types
+//! - Filters: scale-offset or n-bit, shuffle, DEFLATE or szip (with the feature
+//!   `szip`), and fletcher32, in h5py's order
+//! - Attributes: a method per common type, any numeric type in either byte order
+//!   via [`FileWriter::write_numeric_attr`], and any datatype and shape via
+//!   [`FileWriter::write_attr_values`]
+//! - A dataset whose elements hold references or variable-length values cannot
+//!   be compact
 
+mod api_attr_storage;
 mod api_attrs;
 mod api_datasets;
 mod api_dtypes;
 mod api_filters;
 mod api_groups;
 mod api_links;
+mod api_precision;
+mod api_values;
+mod api_virtual;
+mod attr_storage;
 mod btree_v1;
 mod btree_v2;
 mod build;
-mod checksum;
+use oxih5_format::checksum;
 mod chunked;
+mod dense;
 mod dtype;
 mod elem;
 mod format;
 mod fractal_heap;
+mod image;
 mod link;
 mod oh;
+mod oh_v2;
 mod payload;
 mod pipeline;
 mod plan;
+mod refs;
+mod selection;
 mod tree;
+mod values;
 
 #[cfg(test)]
 mod golden_tests;
@@ -141,8 +157,16 @@ fn narrow<T: TryFrom<usize>>(what: &str, value: usize) -> Result<T, OxiH5Error> 
 ///
 /// # Errors
 ///
-/// Returns `OxiH5Error::Format`, naming `what`, if either multiply overflows.
+/// Returns `OxiH5Error::Format`, naming `what`, if either multiply overflows, or
+/// if the shape has more dimensions than HDF5 allows.
 fn checked_byte_len(what: &str, shape: &[usize], elem_size: usize) -> Result<usize, OxiH5Error> {
+    if shape.len() > api_values::MAX_RANK {
+        return Err(OxiH5Error::Format(format!(
+            "{what}: {} dimensions are over the {} HDF5 allows",
+            shape.len(),
+            api_values::MAX_RANK
+        )));
+    }
     let n_elems = shape
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -154,6 +178,11 @@ fn checked_byte_len(what: &str, shape: &[usize], elem_size: usize) -> Result<usi
 
 // ---------------------------------------------------------------------------
 pub use api_datasets::NumericValues;
+pub use api_filters::{ScaleOffset, SzipCoding};
+pub(crate) use btree_v1::NodeWidths;
+pub(crate) use build::{additions, Additions};
+pub(crate) use plan::{Base, ExistingObject};
+pub use values::WriteValue;
 
 // FileWriter — public API
 // ---------------------------------------------------------------------------
@@ -161,7 +190,7 @@ pub use api_datasets::NumericValues;
 /// HDF5 file writer.
 ///
 /// Supports:
-/// - Contiguous and chunked (unlimited) datasets
+/// - Contiguous and chunked datasets, with fixed or unlimited dimensions
 /// - Sub-groups nested to any depth
 /// - String, f64, i64, i32, `f64[]`, `i64[]`, string-vector and
 ///   object-reference-list attributes, on datasets **and** on groups
@@ -213,6 +242,12 @@ impl FileWriter {
         Self {
             root: GroupNode::new(""),
         }
+    }
+
+    /// Whether there is anything but attributes of the root group.
+    pub(crate) fn has_members(&self) -> bool {
+        let root = &self.root;
+        !(root.datasets.is_empty() && root.groups.is_empty() && root.links.is_empty())
     }
 
     /// The root group, for the layout pass.

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/oxih5-core.svg)](https://crates.io/crates/oxih5-core)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**34 tests passing** (`cargo nextest run -p oxih5-core --all-features`; 22 with default features) · 1 doc test · zero clippy / rustdoc warnings
+**34 tests passing** (`cargo nextest run -p oxih5-core --all-features`; 22 with default features) · 1 doc tests · zero clippy / rustdoc warnings
 
 `oxih5-core` defines the shared, parser-agnostic data model for **OxiH5**, the COOLJAPAN Pure-Rust HDF5 reader/writer. It contains the in-memory representations of an HDF5 file's contents — datatypes, datasets, attributes, groups, links, filter pipelines — plus the crate-wide [`OxiH5Error`] error enum. It deliberately contains **no binary-parsing logic**: the on-disk format readers live in `oxih5-format`, and the user-facing file API lives in the `oxih5` facade.
 
@@ -13,10 +13,10 @@ The headline type is [`Dataset`], a fully-decoded N-dimensional array (raw bytes
 
 ```toml
 [dependencies]
-oxih5-core = "0.2.4"
+oxih5-core = "0.3.0"
 
 # Optional: enable the ndarray bridge (Dataset::to_array_* — full numeric coverage)
-oxih5-core = { version = "0.2.4", features = ["ndarray"] }
+oxih5-core = { version = "0.3.0", features = ["ndarray"] }
 ```
 
 ## Quick Start
@@ -123,7 +123,7 @@ Full numeric coverage — one `to_array_*` per eager/lazy accessor type above.
 | `Int` | `size`, `signed: bool`, `order` | Fixed-width integer |
 | `Float` | `size`, `order` | IEEE float (2/4/8 bytes) |
 | `String` | `fixed_len: Option<usize>`, `charset` | `None` ⇒ variable-length |
-| `Compound` | `fields: Vec<CompoundField>` | Struct-like record |
+| `Compound` | `fields: Vec<CompoundField>`, `size: usize` | Struct-like record; `size` is the declared record size, including padding after the last field |
 | `Array` | `base: Box<Dtype>`, `dims` | Fixed-size nested array |
 | `Enum` | `base: Box<Dtype>`, `members: Vec<(String, i64)>` | Named integer constants |
 | `Opaque` | `size`, `tag: String` | Uninterpreted bytes |
@@ -201,4 +201,4 @@ Most users should depend on the `oxih5` facade, which re-exports `Dataset`, `Dty
 
 ## License
 
-Apache-2.0 — COOLJAPAN OU (Team Kitasan)
+Apache-2.0 — COOLJAPAN OU (Team KitaSan)

@@ -572,11 +572,13 @@ impl FileWriter {
     /// Used for NetCDF-4 global metadata such as `_nc3_strict`.  Equivalent to
     /// `write_string_attr("/", name, value)`, which is also how it is
     /// implemented; the root group is not special any more.
-    pub fn write_root_str_attr(&mut self, name: &str, value: &str) {
-        // `"/"` is the one path that always resolves — the root group exists
-        // for the lifetime of the writer — so this cannot fail, and the
-        // infallible signature is preserved for existing callers.
-        let _ = self.write_string_attr("/", name, value);
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_string_attr`], if HDF5 cannot have an attribute of this
+    /// name.
+    pub fn write_root_str_attr(&mut self, name: &str, value: &str) -> Result<(), OxiH5Error> {
+        self.write_string_attr("/", name, value)
     }
 
     /// Attach one attribute to whatever `path` names.
@@ -600,6 +602,7 @@ impl FileWriter {
         attr_name: &str,
         kind: AttrKind,
     ) -> Result<(), OxiH5Error> {
+        self.check_new_attr(path, attr_name)?;
         let attrs = attrs_mut(&mut self.root, path)?;
         if let Some(existing) = attrs.iter_mut().find(|a| a.name == attr_name) {
             existing.kind = kind;

@@ -74,3 +74,9 @@ name = "fuzz_vlen_values"
 path = "fuzz_targets/fuzz_vlen_values.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_edit"
+path = "fuzz_targets/fuzz_edit.rs"
+test = false
+doc = false

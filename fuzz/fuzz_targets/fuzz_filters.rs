@@ -14,24 +14,15 @@ fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {
         return;
     }
-    // Cycle through the five filter ids the default build supports, plus one
+    // Cycle through the filter ids the default build supports, plus one
     // unknown id to exercise the "unsupported filter" error path.
-    let filter_id = (data[0] % 6) as u16;
+    let filter_id = (data[0] % 7) as u16;
     let elem_size = (data[1] as usize % 16) + 1;
     let filter_mask = u32::from(data[2]);
-    // A handful of small client-data words covers nbit's
-    // [count, class, sizeof, sign, byte_order, precision, bit_offset] shape
-    // and scaleoffset's [scale_type, scale_factor] shape without needing a
-    // dedicated encoding per filter id.
-    let client_data = vec![
-        elem_size as u32,
-        0,
-        elem_size as u32,
-        0,
-        0,
-        (data[3] as u32) % 64,
-        0,
-    ];
+    // The parameters come from the input too: those of nbit describe a whole
+    // datatype. Most are small numbers, so one byte each is enough.
+    let (params, data) = data[4..].split_at((data[3] as usize % 32).min(data.len() - 4));
+    let client_data = params.iter().map(|&b| u32::from(b)).collect();
     let pipeline = FilterPipeline {
         filters: vec![FilterInfo {
             id: filter_id,
@@ -41,20 +32,15 @@ fuzz_target!(|data: &[u8]| {
         }],
     };
 
-    let _ = oxih5_format::filters::apply_pipeline_sized(
-        &data[4..],
-        &pipeline,
-        filter_mask,
-        elem_size,
-        None,
-    );
+    let _ =
+        oxih5_format::filters::apply_pipeline_sized(data, &pipeline, filter_mask, elem_size, None);
     // Also exercise the `expected_out_len`-aware call path (szip RAW mode's
     // only source of an output length, but harmless to pass for every id).
     let _ = oxih5_format::filters::apply_pipeline_sized(
-        &data[4..],
+        data,
         &pipeline,
         filter_mask,
         elem_size,
-        Some(data.len() * 4),
+        Some(data.len() * 4 + 64),
     );
 });

@@ -3,6 +3,7 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use crate::btree_v2::ChunkRecord;
+use crate::limits;
 use crate::message::LayoutInfo;
 // Only reachable through `assemble_chunks_with_fill`'s call from the
 // non-parallel arm of `read_chunked` below — gate the import to match, or it
@@ -64,14 +65,13 @@ pub fn assemble_chunks(
         ));
     }
 
-    let total_elems: u64 = dataset_dims.iter().product();
-    let mut output = vec![0u8; total_elems as usize * elem_size];
+    let mut output = limits::alloc_filled(limits::byte_len(dataset_dims, elem_size)?, None, None)?;
 
     // Pre-compute row-major strides for the dataset (in elements).
     let dataset_strides = row_major_strides(dataset_dims);
     // Pre-compute row-major strides for the chunk (in elements).
     let chunk_strides = row_major_strides(chunk_dims);
-    let chunk_volume: u64 = chunk_dims.iter().product();
+    let chunk_volume = limits::byte_len(chunk_dims, 1)?;
 
     for chunk in chunks {
         // Validate that the chunk's offset vector has the right length.
@@ -89,7 +89,7 @@ pub fn assemble_chunks(
         let chunk_data = apply_filters(raw, chunk.filter_mask)?;
 
         // Scatter each element in the chunk into the output buffer.
-        let n_chunk_elems = (chunk_data.len() / elem_size).min(chunk_volume as usize);
+        let n_chunk_elems = (chunk_data.len() / elem_size).min(chunk_volume);
 
         for flat_chunk_idx in 0..n_chunk_elems {
             // Decompose flat_chunk_idx into per-dimension chunk-local coords (row-major).
@@ -100,7 +100,7 @@ pub fn assemble_chunks(
             let mut in_bounds = true;
 
             for d in 0..ndims {
-                let dataset_coord = chunk.offsets[d] + chunk_coords[d];
+                let dataset_coord = chunk.offsets[d].saturating_add(chunk_coords[d]);
                 if dataset_coord >= dataset_dims[d] {
                     // Padding element outside the dataset boundary.
                     in_bounds = false;
@@ -164,6 +164,7 @@ pub fn read_chunked(
         chunk_dims,
         index_type,
         single_chunk,
+        partial_chunks_unfiltered,
     } = layout
     else {
         return Err(OxiH5Error::Format(
@@ -202,27 +203,24 @@ pub fn read_chunked(
             max_dims,
             elem_size,
             single_chunk: *single_chunk,
+            partial_chunks_unfiltered: *partial_chunks_unfiltered,
         },
         cache,
     )?;
 
+    // A fill value of the wrong width describes no element; read zeros instead.
+    let fill = fill_value.filter(|fv| fv.len() == elem_size);
+    let max_read_bytes = cache.and_then(ChunkIndexCache::max_read_bytes);
+    let output_len = limits::byte_len(dataset_dims, elem_size)?;
+    let chunk_len = limits::byte_len(&real_chunk_dims, elem_size)?;
+    // Filters can say that they produce a whole chunk from a few bytes.
+    if !pipeline.filters.is_empty() && !chunks_arc.is_empty() {
+        limits::check(chunk_len, max_read_bytes)?;
+    }
+
     #[cfg(feature = "parallel")]
     {
-        // Build the output buffer, tiled with the fill value if provided.
-        let make_fill_buf = |n_elems: usize| -> Vec<u8> {
-            match fill_value {
-                Some(fv) if fv.len() == elem_size && elem_size > 0 => fv
-                    .iter()
-                    .cycle()
-                    .take(n_elems * elem_size)
-                    .cloned()
-                    .collect(),
-                _ => vec![0u8; n_elems * elem_size],
-            }
-        };
-
-        let total_elems: u64 = dataset_dims.iter().product();
-        let mut output = make_fill_buf(total_elems as usize);
+        let mut output = limits::alloc_filled(output_len, fill, max_read_bytes)?;
 
         // Phase 1 (parallel): read + decompress each chunk concurrently.
         let decompressed: Vec<(Vec<u64>, Vec<u8>)> = chunks_arc
@@ -234,7 +232,7 @@ pub fn read_chunked(
                     rec.filter_mask,
                     Some(pipeline),
                     elem_size,
-                    Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
+                    Some(chunk_len),
                 )?;
                 Ok((rec.offsets.clone(), data))
             })
@@ -262,18 +260,12 @@ pub fn read_chunked(
         &real_chunk_dims,
         dataset_dims,
         elem_size,
-        fill_value,
+        limits::alloc_filled(output_len, fill, max_read_bytes)?,
         |raw, mask| {
             if pipeline.filters.is_empty() {
                 Ok(raw.to_vec())
             } else {
-                filters::apply_pipeline_sized(
-                    raw,
-                    pipeline,
-                    mask,
-                    elem_size,
-                    Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
-                )
+                filters::apply_pipeline_sized(raw, pipeline, mask, elem_size, Some(chunk_len))
             }
         },
     )
@@ -281,8 +273,8 @@ pub fn read_chunked(
 
 /// Assemble a complete chunked dataset with optional fill value support.
 ///
-/// Like [`assemble_chunks`] but initialises the output buffer and sparse chunks
-/// with `fill_value` bytes instead of zeros.
+/// Like [`assemble_chunks`] but writes into `output`, which the caller has
+/// sized for the whole dataset and initialised with the fill value.
 ///
 /// Used by the sequential (non-parallel) code path in [`read_chunked`].
 #[cfg(any(not(feature = "parallel"), test))]
@@ -292,7 +284,7 @@ pub(super) fn assemble_chunks_with_fill(
     chunk_dims: &[u64],
     dataset_dims: &[u64],
     elem_size: usize,
-    fill_value: Option<&[u8]>,
+    mut output: Vec<u8>,
     apply_filters: impl Fn(&[u8], u32) -> Result<Vec<u8>, OxiH5Error>,
 ) -> Result<Vec<u8>, OxiH5Error> {
     let ndims = dataset_dims.len();
@@ -309,21 +301,9 @@ pub(super) fn assemble_chunks_with_fill(
         ));
     }
 
-    let total_elems: u64 = dataset_dims.iter().product();
-    let n_total = total_elems as usize;
-    let mut output = match fill_value {
-        Some(fv) if fv.len() == elem_size => fv
-            .iter()
-            .cycle()
-            .take(n_total * elem_size)
-            .cloned()
-            .collect(),
-        _ => vec![0u8; n_total * elem_size],
-    };
-
     let dataset_strides = row_major_strides(dataset_dims);
     let chunk_strides = row_major_strides(chunk_dims);
-    let chunk_volume: u64 = chunk_dims.iter().product();
+    let chunk_volume = limits::byte_len(chunk_dims, 1)?;
 
     for chunk in chunks {
         if chunk.offsets.len() < ndims {
@@ -336,7 +316,7 @@ pub(super) fn assemble_chunks_with_fill(
         }
         let raw = read_chunk_bytes(file_data, chunk)?;
         let chunk_data = apply_filters(raw, chunk.filter_mask)?;
-        let n_chunk_elems = (chunk_data.len() / elem_size).min(chunk_volume as usize);
+        let n_chunk_elems = (chunk_data.len() / elem_size).min(chunk_volume);
 
         for flat_chunk_idx in 0..n_chunk_elems {
             let chunk_coords = flat_to_coords(flat_chunk_idx, &chunk_strides, ndims);
@@ -344,7 +324,7 @@ pub(super) fn assemble_chunks_with_fill(
             let mut in_bounds = true;
 
             for d in 0..ndims {
-                let dataset_coord = chunk.offsets[d] + chunk_coords[d];
+                let dataset_coord = chunk.offsets[d].saturating_add(chunk_coords[d]);
                 if dataset_coord >= dataset_dims[d] {
                     in_bounds = false;
                     break;

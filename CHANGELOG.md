@@ -7,7 +7,225 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [0.2.4] - Unreleased
+## [0.3.0] - 2026-12-31
+
+### Changed (breaking)
+
+- **`Dtype::Compound` has a new field, `size`**: the record size the file
+  declares. A match on `Dtype::Compound { fields }` needs `..`, and code that
+  builds the variant has to supply the size. The fields alone cannot give it,
+  because a record may be padded after its last field.
+- `Dtype::size()` of a compound returns that declared size. For a record
+  holding a variable-length member it used to return `None`.
+- Integers of reduced precision are read as ordinary integers, no longer as the
+  raw bits of the file, which `as_i16` and the like took for the value. So are
+  those in enumerations, with their members, and in variable-length sequences:
+  `dataset_values` and `dataset_vlen_sequences` read these, `dataset` refuses
+  them, and an attribute with them is `Dtype::Opaque`.
+  `FileEditor` takes them in the same form; `write_dataset_in_place` refuses them.
+- The limit of 2^24 chunks per dataset written is gone. A chunk of 4 GiB or more
+  is an error before anything is compressed.
+- Floats whose parts have unusual sizes or places are read as ordinary ones of
+  the same size, no longer as the raw bits of the file. A dataset with one that
+  has no exact counterpart there is `NotImplemented`; an attribute with one has
+  the datatype `Dtype::Opaque`, and the other attributes stay readable.
+- `FileWriter::write_root_str_attr` returns a `Result`.
+- Datasets with more than 32 dimensions, and attributes whose name is empty or
+  has a NUL byte, are refused when they are created. libhdf5 could not open
+  the former nor list the latter.
+- `set_fill_value_*` accepts big-endian datasets.
+- `RegionSelection` has the new variants `All` and `None`.
+- Fixed-length UTF-8 strings inside records, arrays and sequences are written as
+  such; they were marked as ASCII.
+- `Link` has a new variant, `UserDefined`, for link types that an application
+  has registered. A group with such a link used to be unreadable.
+- `Group::datasets` and `File::dataset_names` no longer list committed
+  datatypes, which are not datasets.
+- Attributes of a dataset that cannot be read because its header is damaged are
+  an error now, not an empty list.
+- A soft or external link whose target is too long for the file is refused when
+  it is created, no longer when the file is built.
+- In `oxih5-format`: `Message` has `flags` and `creation_order`, `ParsedLink` has `creation_order`,
+  `LayoutInfo::Chunked` has `partial_chunks_unfiltered`, and
+  `LayoutInfo::Contiguous` can have the undefined address; `VdsSelection` has
+  `Blocks` and `Points`; `selection_runs` replaces `selection_element_offsets`;
+  `parse_fixed_array` takes the geometry and replaces `parse_fixed_array_v4`;
+  `parse_name_index` takes an optional hash; a `LayoutInfo::Contiguous` from a
+  message of version 1 or 2 has its size only after `LayoutInfo::complete`; `unpack_nbit` and
+  `decode_scaleoffset_int` are gone, the filters decode complete chunks.
+
+### Added
+
+- **`FileEditor` changes existing files in place**: `extend_dataset`, `append`,
+  `write_dataset_slice` and `write_dataset_hyperslab`, for every storage layout,
+  every chunk index and every filter that this library can apply. What a call
+  does not name stays as it is, including what the library cannot read. Checked
+  by making the same random changes with libhdf5.
+- **`FileEditor::add`** puts everything a `FileWriter` describes into an existing
+  file. Groups that are there already get the new members and attributes; hard
+  links and references can lead to objects of the file.
+  `FileEditor::set_attributes` does it for the attributes of one object.
+- **`FileWriter::create_virtual_dataset`**: datasets that show parts of others,
+  in the same file or elsewhere, also with selections that have no end.
+- Datasets of variable-length values and references can be chunked, filtered and
+  given a maximum shape; they had to be contiguous.
+- Groups of any size in dense storage; the writer's limit of about four thousand
+  members is gone. `FileWriter::set_creation_order_indexed` adds the index by
+  creation order, h5py's `track_order` with `H5P_CRT_ORDER_INDEXED`.
+- `FileWriter::set_dense_attributes`, `set_track_attribute_order` and
+  `set_attribute_order_indexed`. Attributes over 64 KiB are stored outside the
+  object header; they were refused.
+- `File::dataset_info` and `Group::dataset_info`: shape, datatype, storage,
+  filters, fill value and attributes of a dataset without reading its values.
+  `File::contains` and `oxinetcdf` use it, so opening a netCDF file no longer
+  reads every variable, and a variable whose values cannot be read is listed
+  and gives the error when it is read (reported in #1 / #2).
+- `File::dataset_values` and `AttrView::values`: the values of any datatype,
+  nested ones included.
+- `FileWriter::create_dataset_from_values` and `write_attr_values` write every
+  datatype that the reader represents, nested in any way, with object and region
+  references given by path. `create_enum_dataset`, and `set_fill_value` for
+  structured types. The entry points that take raw compounds, arrays and
+  sequences accept nested types of fixed size.
+- `FileWriter::set_scaleoffset`, `set_nbit` and `set_szip` (feature `szip`),
+  with the parameters and chunk bytes of libhdf5.
+- `FileWriter::write_dataset_with_precision`: integers that use only some of
+  their bits.
+- `FileWriter::set_max_shape`: any dimension can be unlimited or have a maximum.
+- `File::chunk_locations`: where each chunk is stored.
+- `File::map` for a file that is already open, `File::with_source_dir`, and
+  `Clone` for `File`.
+- `Group::member_names`: every member, whatever it is and leads to.
+- Datasets whose values are in external files without HDF5 structure. The files
+  must be in the directory of the HDF5 file or below it, because a file from an
+  untrusted source could otherwise name any file of the host;
+  `File::with_external_data_anywhere` lifts that.
+- Files with a user block.
+- Data layout messages of versions 1 and 2, from before HDF5 1.6.3.
+- `File::with_max_read_bytes`: a limit on every buffer a chunked or virtual
+  dataset read allocates. Groups, external links and virtual-dataset sources
+  inherit it.
+- `Dtype::stored_size()`, the bytes one element takes in the file, and
+  `Dtype::contains_vlen()`.
+- `Dtype::contains_addresses()`: whether the bytes of an element are or hold
+  addresses in the file.
+- `File::header_addr_of` accepts `/`.
+- `oxih5_format::numbers`, which makes ordinary numbers of integers and floats
+  that are stored in another form.
+- `oxih5_format::edit`, on which `FileEditor` is built, `filter_encode`, and
+  `checksum`, which was private to the writer.
+- `oxih5_format::limits`, the overflow-checked allocation the readers share.
+
+### Fixed
+
+A comparison with h5py 3.16 / libhdf5 2.0.0 over some 3300 values found the
+following (`h5py_matrix_tests.rs`). Several of them were reported in #1 / #2.
+
+**Objects were lost**
+
+- **All attributes of an object with more than eight** (or a large one) were
+  missing without an error: they are in a fractal heap with an index of their
+  own. Attributes and links come in the order of creation where the file
+  tracks it.
+- Links of a large group: the heap and index addresses were read from the wrong
+  place when the creation order was indexed, heaps beyond one block were read
+  wrongly, compressed heaps and links too long for a block not at all, and
+  records in inner nodes of a version-2 B-tree were skipped. Finding one member
+  of a large group no longer reads all of them.
+- Messages that say where the real one is, such as a committed datatype used by
+  a dataset or an attribute, and the file's heap for shared messages.
+- A group reached through a soft link to an external link, and any path that
+  goes on behind an external link; `dataset_slice`, `dataset_hyperslab`,
+  `dataset_strings` and `dataset_vlen_sequences` follow external links.
+- `File::walk` no longer recurses for ever in a group that contains itself.
+
+**Values were wrong or refused**
+
+- **The scaleoffset filter** misread the chunk header, so that every dataset
+  with it was wrong. Integers and floats of all sizes and both byte orders work,
+  with and without a fill value, and so does a bit count equal to the size of
+  the type, for which libhdf5 stores the chunks unchanged.
+- **The n-bit filter** ignored the byte order and refused floats, arrays and
+  records.
+- **Virtual datasets**: regions without a source were zero instead of the fill
+  value, and a missing source was an error. A source in the same file was
+  refused when written with `libver='latest'`, as was a virtual dataset without
+  any source. Selections of any shape work,
+  unlimited ones grow with their sources, `%b` in a source's name is the number
+  of the block, a source of another numeric type is converted, and
+  `dataset_strings` and `dataset_vlen_sequences` read variable-length elements.
+- **The fixed-array chunk index** with more than 1024 chunks, and with filtered
+  chunks whose size field is not eight bytes wide.
+- **Chunks without an index** ("implicit") of a dataset with room to grow were
+  looked for in the wrong places.
+- A contiguous dataset that was never written is its fill value, not an error.
+- Partial chunks at the edge of a dataset that bypass the filters.
+- The shuffle filter on variable-length elements, which h5py writes, and on
+  chunks that are not a whole number of elements.
+- `File::superblock_extension` looked for the File Space Info message under the
+  type of another one, and so never found it.
+- Files whose addresses or lengths are not eight bytes wide gave nonsense
+  errors; they are `NotImplemented`.
+
+**Records were read wrongly**
+
+- **Padded records.** The declared record size was dropped and replaced by the
+  end of the last field. A chunked dataset of records with trailing padding
+  came back with every record after the first shifted, without an error; the
+  compound decoder did the same to contiguous data, attributes and
+  variable-length sequences.
+- **Datatype message versions 2 and later.** The property bytes of integers,
+  floats and bit fields were skipped only in version 1, although every version
+  has them; member names in version 2 were not padded; and member offsets from
+  version 3 on were read as four bytes instead of the fewest that hold the
+  record size. Records written with `libver='latest'`, and any record with an
+  array member, gave an error or nonsense.
+- **Array members of version-1 records** (HDF5 before 1.4) were read as scalars.
+- **Chunked records with variable-length members**, such as the `Group_F` table
+  every S-100 product carries, failed with `element size not supported`.
+- Chunks over the edge of a dataset are written with its fill value there instead
+  of zeros.
+- Groups written with dense link storage declared a limit for one object that is
+  too large for their heap: libhdf5 damaged such a group when it added a link of
+  nearly 64 KiB.
+- szip chunks written by libhdf5 are decoded correctly.
+- Setting a filter on a compact dataset is an error; it lost the data.
+- Datasets whose maximum size allows more than 2^32 chunks can be read when their
+  index is a fixed array.
+- Chunks that go through szip after Fletcher32 are read; they have four bytes
+  more than a chunk at that point.
+- Scale-offset chunks of floats with NaN as the fill value are stored as
+  libhdf5 does; its version 1.14 could not read chunks at the edge.
+- A filtered chunk that decodes to fewer bytes than a chunk has is an error; the
+  rest read as zeros.
+- Chunks that scale-offset stores unscaled after another filter has packed them
+  are read.
+- Link names in messages declare that they are UTF-8 when they are not ASCII.
+- n-bit datasets of records with a member after an array of arrays or records
+  are `NotImplemented`: libhdf5 packs them with the parameters of another
+  member, so what they hold cannot be told.
+- `Dataset::slice` works on variable-length elements.
+- Region references were decoded from a layout that libhdf5 does not use,
+  enumeration values of big-endian, unsigned and odd-width bases were misread,
+  and the character set of variable-length strings came from the wrong bits.
+
+**Allocations sized by the file**
+
+- Dataset and chunk sizes from the header were multiplied without an overflow
+  check and allocated as they came, so a small damaged file could abort the
+  process. A size that overflows or cannot be allocated is now an error.
+- The size of a version-2 object header or of its continuation was added to a
+  position without an overflow check: a panic in debug builds, and in release
+  builds a header that read as empty.
+- A small file of virtual datasets that are sources of one another took
+  exponential time; each is read once now, and one that is its own source is an
+  error.
+- `File::with_max_read_bytes` also limits the chunks that filters produce.
+- `Dataset::slice` checks that the data holds as many elements as the shape
+  claims before allocating.
+- Element, member and chunk counts no longer reserve more memory than the bytes
+  behind them justify, and the scaleoffset filter rejects an element width that
+  is not an integer's instead of panicking.
 
 ## [0.2.3] - 2026-08-06
 

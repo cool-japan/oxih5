@@ -31,9 +31,9 @@ pub struct ParsedLinkInfo {
 ///            bit 0: creation-order tracked
 ///            bit 1: creation-order indexed
 /// [2   8]  creation-order value (only if bit 0 set)
-/// [*   soo] B-tree v2 by creation order (only if bit 1 set)
-///  *   soo  B-tree v2 by name (u64::MAX = absent)
 ///  *   soo  fractal heap address (u64::MAX = absent)
+///  *   soo  B-tree v2 by name (u64::MAX = absent)
+/// [*   soo] B-tree v2 by creation order (only if bit 1 set)
 /// ```
 pub fn parse_link_info(body: &[u8], ctx: &ParseContext) -> Result<ParsedLinkInfo, OxiH5Error> {
     if body.len() < 2 {
@@ -54,34 +54,17 @@ pub fn parse_link_info(body: &[u8], ctx: &ParseContext) -> Result<ParsedLinkInfo
         pos += 8;
     }
 
-    // Optional B-tree v2 address indexed by creation order (present if bit 1 is set).
-    let creation_order_index_address = if creation_order_indexed {
+    let mut address = || -> Result<Option<u64>, OxiH5Error> {
         let addr = ctx.read_offset(body, pos)?;
         pos += ctx.size_of_offsets as usize;
-        if addr == u64::MAX {
-            None
-        } else {
-            Some(addr)
-        }
-    } else {
-        None
+        Ok((addr != u64::MAX).then_some(addr))
     };
-
-    // Fractal heap address is always present (comes before name index per HDF5 spec §IV.A.2.a).
-    let heap_raw = ctx.read_offset(body, pos)?;
-    pos += ctx.size_of_offsets as usize;
-    let fractal_heap_address = if heap_raw == u64::MAX {
-        None
+    let fractal_heap_address = address()?;
+    let name_index_address = address()?;
+    let creation_order_index_address = if creation_order_indexed {
+        address()?
     } else {
-        Some(heap_raw)
-    };
-
-    // B-tree v2 index by name is always present (follows the fractal heap address).
-    let name_index_raw = ctx.read_offset(body, pos)?;
-    let name_index_address = if name_index_raw == u64::MAX {
         None
-    } else {
-        Some(name_index_raw)
     };
 
     Ok(ParsedLinkInfo {
@@ -103,6 +86,9 @@ pub struct ParsedLink {
     pub name: String,
     /// Link target.
     pub link: Link,
+    /// Position in the order in which the group's links were made, when the
+    /// group keeps track of it.
+    pub creation_order: Option<u64>,
 }
 
 /// Bits 0-1 of the Link message flags encode the width of the link-name
@@ -157,9 +143,13 @@ pub fn parse_link(body: &[u8], ctx: &ParseContext) -> Result<ParsedLink, OxiH5Er
     };
 
     // Optional creation order (8 bytes, bit 2).
-    if (flags & 0b0000_0100) != 0 {
+    let creation_order = if (flags & 0b0000_0100) != 0 {
+        let order = ctx.read_int_generic(body, pos, 8)?;
         pos += 8;
-    }
+        Some(order)
+    } else {
+        None
+    };
 
     // Optional charset (1 byte, bit 4 per HDF5 spec §IV.A.2.c).
     if (flags & 0b0001_0000) != 0 {
@@ -262,14 +252,14 @@ pub fn parse_link(body: &[u8], ctx: &ParseContext) -> Result<ParsedLink, OxiH5Er
             })?;
             Link::External { file, path }
         }
-        other => {
-            return Err(OxiH5Error::NotImplemented(format!(
-                "user-defined link type {other}"
-            )));
-        }
+        kind => Link::UserDefined { kind },
     };
 
-    Ok(ParsedLink { name, link })
+    Ok(ParsedLink {
+        name,
+        link,
+        creation_order,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -413,14 +403,12 @@ mod tests {
         let flags: u8 = 0b0000_1000;
         let name = "x";
         let mut body = vec![1u8, flags];
-        body.push(10u8); // unknown link type
+        body.push(100u8); // a type only its application knows
         body.push(name.len() as u8);
         body.extend_from_slice(name.as_bytes());
 
-        let result = parse_link(&body, &ctx);
-        assert!(
-            matches!(result, Err(OxiH5Error::NotImplemented(_))),
-            "expected NotImplemented, got {result:?}"
-        );
+        let link = parse_link(&body, &ctx).unwrap();
+        assert_eq!(link.name, "x");
+        assert_eq!(link.link, Link::UserDefined { kind: 100 });
     }
 }

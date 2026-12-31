@@ -3,6 +3,7 @@ use crate::chunked::{
     row_major_strides, ChunkIndexCache, ChunkIndexQuery, ChunkSliceParams, DatasetShape,
 };
 use crate::hyperslab::{scatter_chunk_hyperslab, Hyperslab};
+use crate::limits;
 use crate::message::LayoutInfo;
 use oxih5_core::{FilterPipeline, OxiH5Error};
 use std::collections::HashMap;
@@ -50,6 +51,7 @@ pub fn read_chunked_hyperslab(
         chunk_dims,
         index_type,
         single_chunk,
+        partial_chunks_unfiltered,
     } = layout
     else {
         return Err(OxiH5Error::Format(
@@ -77,7 +79,6 @@ pub fn read_chunked_hyperslab(
     }
 
     let out_shape = selection.output_shape();
-    let out_elems: u64 = out_shape.iter().product();
     let bbox = selection.bounding_ranges();
 
     // Validate that the bounding box is within the dataset.
@@ -129,6 +130,7 @@ pub fn read_chunked_hyperslab(
             max_dims,
             elem_size,
             single_chunk: *single_chunk,
+            partial_chunks_unfiltered: *partial_chunks_unfiltered,
         },
         cache,
     )?;
@@ -141,20 +143,15 @@ pub fn read_chunked_hyperslab(
         }
     }
 
-    let chunk_volume: u64 = real_chunk_dims.iter().product();
-
-    // Closure that builds a fill buffer for sparse chunks.
-    let make_sparse_fill = |n_elems: usize| -> Vec<u8> {
-        match fill_value {
-            Some(fv) if fv.len() == elem_size && elem_size > 0 => fv
-                .iter()
-                .cycle()
-                .take(n_elems * elem_size)
-                .cloned()
-                .collect(),
-            _ => vec![0u8; n_elems * elem_size],
-        }
-    };
+    // A fill value of the wrong width describes no element; read zeros instead.
+    let fill = fill_value.filter(|fv| fv.len() == elem_size);
+    let max_read_bytes = cache.and_then(ChunkIndexCache::max_read_bytes);
+    let output_len = limits::byte_len(&out_shape, elem_size)?;
+    let chunk_len = limits::byte_len(&real_chunk_dims, elem_size)?;
+    // Filters can say that they produce a whole chunk from a few bytes.
+    if !pipeline.filters.is_empty() && !chunks_arc.is_empty() {
+        limits::check(chunk_len, max_read_bytes)?;
+    }
 
     // Enumerate the chunk-grid cells that overlap the bounding box.
     let first_ci: Vec<u64> = (0..ndims)
@@ -170,7 +167,7 @@ pub fn read_chunked_hyperslab(
     #[cfg(feature = "parallel")]
     {
         // Allocate output buffer (zero-initialised).
-        let mut output = vec![0u8; out_elems as usize * elem_size];
+        let mut output = limits::alloc_filled(output_len, None, max_read_bytes)?;
 
         // Phase 1 (parallel): collect and decompress all present chunks.
         let present_cells: Vec<(Vec<u64>, usize)> = (0..total_cells as usize)
@@ -194,7 +191,7 @@ pub fn read_chunked_hyperslab(
                         rec.filter_mask,
                         Some(pipeline),
                         elem_size,
-                        Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
+                        Some(chunk_len),
                     )?;
                     Ok((origin, data))
                 },
@@ -214,7 +211,7 @@ pub fn read_chunked_hyperslab(
                 if let Some(data) = decomp_map.get(&chunk_origin) {
                     std::borrow::Cow::Borrowed(data.as_slice())
                 } else {
-                    std::borrow::Cow::Owned(make_sparse_fill(chunk_volume as usize))
+                    std::borrow::Cow::Owned(limits::alloc_filled(chunk_len, fill, max_read_bytes)?)
                 };
 
             scatter_chunk_hyperslab(
@@ -234,7 +231,7 @@ pub fn read_chunked_hyperslab(
     // Sequential path (non-parallel builds only).
     #[cfg(not(feature = "parallel"))]
     {
-        let mut output = vec![0u8; out_elems as usize * elem_size];
+        let mut output = limits::alloc_filled(output_len, None, max_read_bytes)?;
 
         for cell_flat in 0..total_cells as usize {
             let ci_rel = flat_to_coords(cell_flat, &ci_strides, ndims);
@@ -253,11 +250,11 @@ pub fn read_chunked_hyperslab(
                         rec.filter_mask,
                         Some(pipeline),
                         elem_size,
-                        Some(real_chunk_dims.iter().product::<u64>() as usize * elem_size),
+                        Some(chunk_len),
                     )?
                 }
             } else {
-                make_sparse_fill(chunk_volume as usize)
+                limits::alloc_filled(chunk_len, fill, max_read_bytes)?
             };
 
             scatter_chunk_hyperslab(
@@ -306,9 +303,9 @@ pub fn gather_hyperslab_contiguous(
     }
 
     let out_shape = selection.output_shape();
-    let out_elems: u64 = out_shape.iter().product();
+    let out_elems = limits::byte_len(&out_shape, 1)?;
 
-    let expected_bytes = dataset_dims.iter().product::<u64>() as usize * elem_size;
+    let expected_bytes = limits::byte_len(dataset_dims, elem_size)?;
     if full_data.len() != expected_bytes {
         return Err(OxiH5Error::Format(format!(
             "gather_hyperslab_contiguous: full_data has {} bytes, expected {} (dims={:?}, elem_size={})",
@@ -322,9 +319,9 @@ pub fn gather_hyperslab_contiguous(
     let dataset_strides = row_major_strides(dataset_dims);
     let out_strides = row_major_strides(&out_shape);
 
-    let mut output = vec![0u8; out_elems as usize * elem_size];
+    let mut output = limits::alloc_filled(limits::byte_len(&out_shape, elem_size)?, None, None)?;
 
-    for out_flat in 0..out_elems as usize {
+    for out_flat in 0..out_elems {
         let out_coords = flat_to_coords(out_flat, &out_strides, ndims);
 
         // Map output coordinate to global dataset coordinate.
@@ -381,6 +378,7 @@ mod tests {
             chunk_dims: vec![0, 4],
             index_type: 0,
             single_chunk: None,
+            partial_chunks_unfiltered: false,
         };
         let pipeline = FilterPipeline { filters: vec![] };
         let dataset_dims = [8u64];
@@ -419,6 +417,7 @@ mod tests {
             chunk_dims: vec![4, 4], // valid, non-zero chunk geometry
             index_type: 0,
             single_chunk: None,
+            partial_chunks_unfiltered: false,
         };
         let pipeline = FilterPipeline { filters: vec![] };
         let dataset_dims = [8u64];
