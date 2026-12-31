@@ -11,16 +11,16 @@ This crate is the recommended entry point: it wires together [`oxih5-core`] (the
 
 ```toml
 [dependencies]
-oxih5 = "0.3.0"
+oxih5 = "0.3.1"
 
 # With the ndarray bridge (Dataset::to_array_f32 / _f64 / _i32):
-oxih5 = { version = "0.3.0", features = ["ndarray"] }
+oxih5 = { version = "0.3.1", features = ["ndarray"] }
 
 # With rayon-parallel chunk assembly:
-oxih5 = { version = "0.3.0", features = ["parallel"] }
+oxih5 = { version = "0.3.1", features = ["parallel"] }
 
 # With the szip filter (id 4), reading and writing:
-oxih5 = { version = "0.3.0", features = ["szip"] }
+oxih5 = { version = "0.3.1", features = ["szip"] }
 ```
 
 ## Quick Start

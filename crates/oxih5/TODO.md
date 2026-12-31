@@ -1,7 +1,7 @@
 # oxih5 TODO (facade)
 
 ## Status
-Read/write facade without open reader or writer gaps. `File` / `Group` / `AttrView` read every storage layout, index and datatype, with or without the values (`dataset_info`); `FileWriter` writes datasets of any datatype (`create_dataset_from_values`) in contiguous, compact, chunked and virtual layouts with the filters scale-offset, n-bit, shuffle, deflate, szip and Fletcher32, links, groups and attributes of any size; `FileEditor` extends, overwrites and adds to existing files. ~18.3 k SLOC (tokei, `crates/oxih5/src`); 639 unit/integration tests with `--all-features` (635 with default features) + 27 doc tests, all pass. Verified against h5py 3.16 / libhdf5 2.0.0 and netCDF4 1.7.4. The open item below is blocked from outside. Status as of v0.3.0 — 2026-12-31.
+Read/write facade without open reader or writer gaps. `File` / `Group` / `AttrView` read every storage layout, index and datatype, with or without the values (`dataset_info`); `FileWriter` writes datasets of any datatype (`create_dataset_from_values`) in contiguous, compact, chunked and virtual layouts with the filters scale-offset, n-bit, shuffle, deflate, szip and Fletcher32, links, groups and attributes of any size; `FileEditor` extends, overwrites and adds to existing files. ~18.3 k SLOC (tokei, `crates/oxih5/src`); 639 unit/integration tests with `--all-features` (635 with default features) + 27 doc tests, all pass. Verified against h5py 3.16 / libhdf5 2.0.0 and netCDF4 1.7.4. The open item below is blocked from outside. Status as of v0.3.1 — 2026-12-31.
 
 ## Core Implementation
 - [x] Implement hierarchical path navigation: `file.dataset("/group1/subgroup/data")` traversing nested groups

@@ -13,10 +13,10 @@ This crate sits between [`oxih5-core`] (the data model) and the [`oxih5`] facade
 
 ```toml
 [dependencies]
-oxih5-format = "0.3.0"
+oxih5-format = "0.3.1"
 
 # Optional: rayon-parallel chunk assembly
-oxih5-format = { version = "0.3.0", features = ["parallel"] }
+oxih5-format = { version = "0.3.1", features = ["parallel"] }
 ```
 
 ## Quick Start

@@ -1,6 +1,6 @@
 # OxiH5 Project TODO
 
-## Status — 0.3.0 (2026-12-31)
+## Status — 0.3.1 (2026-12-31)
 
 Read/write HDF5 library (~43.0 k SLOC Rust in `crates/*/src`, 1129 tests with
 `--all-features` / 1107 with default features + 33 doc tests, all pass; clippy

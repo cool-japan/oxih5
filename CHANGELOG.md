@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.3.1] - Unreleased
+
 ## [0.3.0] - 2026-12-31
 
 ### Changed (breaking)
