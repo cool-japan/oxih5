@@ -8,7 +8,7 @@ no C FFI — and is a member of the [OxiH5](https://github.com/cool-japan/oxih5)
 
 ## Features
 
-- `NcFile::open(path)` / `open_from_bytes(&[u8])` — open any NetCDF-4 file (HDF5 backend,
+- `NcFile::open(path)` / `open_mmap(path)` / `open_from_bytes(&[u8])` / `NcFile::from(oxih5::File)` — open any NetCDF-4 file (HDF5 backend,
   now including files using HDF5 superblock v1, via OxiH5 0.2.0)
 - Full `NcGroup` / `NcVariable` / `NcDimension` / `NcAxis` / `NcAttribute` model
 - NetCDF-4 convention resolution: `DIMENSION_SCALE`, `_Netcdf4Dimid`, `DIMENSION_LIST`

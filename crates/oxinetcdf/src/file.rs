@@ -163,8 +163,37 @@ impl NcFile {
     ///
     /// The file must be a valid HDF5 file written according to the NetCDF-4
     /// conventions (as produced by `netCDF4-python`, `libnetcdf`, etc.).
+    ///
+    /// This loads the whole file into memory; see [`NcFile::open_mmap`] for
+    /// large ones.
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<Self, NcError> {
         let h5 = H5File::open(path)?;
+        Ok(Self { h5 })
+    }
+
+    /// Open a NetCDF-4 file by path, mapped into memory instead of loaded.
+    ///
+    /// Only the parts that are used are read: the metadata for
+    /// [`NcFile::root_group`], and the values of a variable when it is read. The
+    /// file must not be modified for the lifetime of this handle.
+    ///
+    /// For a file that is already open, or for the options of
+    /// [`oxih5::File`], convert one of those:
+    ///
+    /// ```no_run
+    /// use oxinetcdf::NcFile;
+    ///
+    /// let file = std::fs::File::open("model.nc")?;
+    /// let h5 = oxih5::File::map(&file)?.with_max_read_bytes(Some(1 << 30));
+    /// let nc = NcFile::from(h5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NcError`] when the file cannot be opened or mapped.
+    pub fn open_mmap<P: AsRef<std::path::Path>>(path: P) -> Result<Self, NcError> {
+        let h5 = H5File::open_mmap(path)?;
         Ok(Self { h5 })
     }
 
@@ -198,6 +227,13 @@ impl NcFile {
     /// without going through the NetCDF conventions layer.
     pub fn h5(&self) -> &H5File {
         &self.h5
+    }
+}
+
+/// Read an HDF5 file that is already open by the NetCDF-4 conventions.
+impl From<H5File> for NcFile {
+    fn from(h5: H5File) -> Self {
+        Self { h5 }
     }
 }
 

@@ -9,6 +9,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.3.1] - Unreleased
 
+### Added
+
+- `NcFile::open_mmap` maps a netCDF file into memory instead of loading it, so
+  that only the metadata and the variables that are read come from the disk.
+  `NcFile::from` takes an `oxih5::File`, for example one from `File::map`
+  (asked for in #2).
+
 ## [0.3.0] - 2026-12-31
 
 ### Changed (breaking)
